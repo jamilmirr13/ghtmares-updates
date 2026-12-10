@@ -88,9 +88,10 @@ RUNTIME_HELPER_FILE = os.path.join(BASE_DIR, "_manus_runtime.py")
 
 AUTO_SEND_EXTENSIONS = (".xlsx", ".docx", ".pdf", ".csv", ".txt", ".pptx", ".png", ".jpg", ".jpeg", ".zip")
 
-# دالة ربط لعرض الصور ولقطات الشاشة مباشرة داخل واجهة التطبيق
+# دوال ربط لعرض الصور والحالة الحية مباشرة داخل واجهة التطبيق
 on_screenshot_ready = None
 on_status_change = None
+
 
 def _notify_status(msg=""):
     if callable(on_status_change):
@@ -98,6 +99,8 @@ def _notify_status(msg=""):
             on_status_change(msg)
         except Exception:
             pass
+
+
 DEFAULT_WHITELIST = [
     "msedge.exe", "chrome.exe", "firefox.exe", "svchost.exe", "searchhost.exe",
     "searchapp.exe", "wermgr.exe", "python.exe", "pythonw.exe", "smartscreen.exe",
@@ -157,8 +160,8 @@ PROMISE_REGEX = re.compile(
     re.IGNORECASE,
 )
 ACTION_GOAL_REGEX = re.compile(
-    r"(افتح|فتح|دير|اصنع|انشئ|أنشئ|احذف|حذف|امسح|اغلق|أغلق|غلق|سكر|صغر|كبر|صور|لقطة|سكرين|افحص|فحص|"
-    r"ابعث|ارسل|أرسل|شغل|شغّل|تشغيل|اطفئ|اكتب|عدل|عدّل|صلح|مستند|اكسل|إكسل|وورد|تقرير|اضغط|رتب|نظم|"
+    r"(افتح|فتح|دير|اصنع|انشئ|أنشئ|انشأ|انشاء|إنشاء|احذف|حذف|امسح|اغلق|أغلق|غلق|سكر|صغر|كبر|صور|لقطة|سكرين|افحص|فحص|"
+    r"ابعث|ارسل|أرسل|شغل|شغّل|تشغيل|اطفئ|اكتب|أكتب|عدل|عدّل|صلح|مستند|اكسل|إكسل|وورد|تقرير|اضغط|رتب|نظم|"
     r"خلفية|مواصفات|تحقق|غير|غيّر|حط|لعبة|برنامج|اعرض|محتوى|محتويات|وش كاين|ماذا يوجد|داخله|"
     r"excel|word|notepad|zip|pdf|ملف|مجلد|طقس|الطقس|workspace)",
     re.IGNORECASE,
@@ -251,7 +254,6 @@ def ensure_single_instance():
 
 
 def ensure_runtime_helper():
-    # نحتفظ بالملف للتوافق فقط بينما التنفيذ الفعلي يتم مباشرة داخل المحرك
     pass
 
 
@@ -749,13 +751,6 @@ def build_intent_hint(text):
         "مجلد", "ملف", "قرص", "workspace", "desktop", "سطح المكتب",
         "التنزيلات", "المستندات", "داخله", "داخل", "downloads", "documents",
     ))
-   def build_intent_hint(text):
-    t = (text or "").lower()
-    wants_shot = any(k in t for k in ("لقطة", "صور", "تصوير", "سكرين", "screenshot"))
-    mentions_path = any(k in t for k in (
-        "مجلد", "ملف", "قرص", "workspace", "desktop", "سطح المكتب",
-        "التنزيلات", "المستندات", "داخله", "داخل", "downloads", "documents",
-    ))
     wants_create = any(k in t for k in ("انشأ", "أنشئ", "انشاء", "إنشاء", "اصنع", "اعمل", "دير", "اكتب", "أكتب"))
     wants_doc = any(k in t for k in ("مستند", "ملف", "مفكرة", "نصي", "txt", "word", "وورد", "excel", "اكسل", "إكسل"))
 
@@ -1142,7 +1137,6 @@ def _needs_action_nudge(reply_text, goal, executed_count):
     if is_action_goal:
         if FALSE_DONE_REGEX.search(txt):
             return True
-        # إذا طلب المستخدم أمراً فعلياً والنموذج لم يطرح سؤالاً توضيحياً ولم يكتب كوداً، نجبره على التنفيذ
         if not txt.endswith(("؟", "?")):
             return True
     return False
@@ -2017,9 +2011,11 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
             code = item.get("function", {}).get("arguments", {}).get("code", "")
             if first_call_decision == "approve":
                 exec_count += 1
+                _notify_status("⚙️ جارٍ تنفيذ الأمر على الجهاز...")
                 res = tool_run_codeact(code)
                 status, error_retries = _apply_codeact_result(task_id, goal, step, messages, code, res, error_retries)
                 if status == "paused":
+                    _notify_status("")
                     return
             else:
                 messages.append({
@@ -2031,14 +2027,17 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
         while step < MAX_TASK_STEPS:
             if task_cancel_event.is_set():
                 save_task_checkpoint(task_id, goal, "cancelled", step, messages, last_error="أوقفها المستخدم")
+                _notify_status("")
                 send_telegram("⏹️ تم إيقاف المهمة الجارية.")
                 return
 
             step += 1
             send_typing()
+            _notify_status(f"⏳ جارٍ التفكير (خطوة {step})...")
             ok, reply_text = call_ollama_codeact(messages, is_chat=(is_pure_chat or exec_count > 0))
             if not ok:
                 save_task_checkpoint(task_id, goal, "paused_error", step - 1, messages, last_error=reply_text)
+                _notify_status("")
                 send_telegram(f"⚠️ توقفت المهمة عند الخطوة {step}:\n{reply_text}")
                 return
 
@@ -2057,11 +2056,13 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
 
                 if not reply_text:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ من النموذج المحلي")
+                    _notify_status("")
                     send_telegram("⚠️ النموذج المحلي رجّع رداً فارغاً.")
                     return
 
                 save_task_checkpoint(task_id, goal, "completed", step, messages)
                 save_memory("assistant", reply_text)
+                _notify_status("")
                 send_telegram(reply_text)
                 return
 
@@ -2073,6 +2074,7 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
                     {"text": "✅ موافق (نفّذ)", "callback_data": f"approve:{task_id}"},
                     {"text": "❌ رفض (إلغاء)", "callback_data": f"reject:{task_id}"},
                 ]]}
+                _notify_status("")
                 send_telegram(
                     f"🛡️ فلتر الأمان أوقف كوداً حساساً قبل التنفيذ:\n• السبب: {reason}\n\n{preview}\n\nهل توافق على تنفيذه؟",
                     reply_markup=kb,
@@ -2080,16 +2082,20 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
                 return
 
             exec_count += 1
+            _notify_status("⚙️ جارٍ تنفيذ الأمر على الجهاز...")
             res = tool_run_codeact(code)
             status, error_retries = _apply_codeact_result(task_id, goal, step, messages, code, res, error_retries)
             if status == "paused":
+                _notify_status("")
                 return
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="وصلت للحد الأقصى للخطوات")
+        _notify_status("")
         send_telegram(f"⏸️ وصلت المهمة إلى {MAX_TASK_STEPS} خطوة.")
     except Exception as e:
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=str(e))
+        _notify_status("")
         send_telegram(f"⚠️ خطأ داخلي في المحرك المحلي:\n{e}")
 
 
@@ -2152,6 +2158,7 @@ def _process_cloud_tool_calls(task_id, goal, step, messages, calls):
             )
             return "paused"
 
+        _notify_status(f"⚙️ جارٍ تنفيذ ({fn_name})...")
         result = execute_cloud_tool(fn_name, fn_args, goal=goal)
         messages.append({
             "role": "tool",
@@ -2177,6 +2184,7 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
                 fn_args = tc0["function"]["arguments"]
                 if first_call_decision == "approve":
                     exec_count += 1
+                    _notify_status(f"⚙️ جارٍ تنفيذ ({fn_name})...")
                     result = execute_cloud_tool(fn_name, fn_args, goal=goal)
                 else:
                     result = {"ok": False, "error": "رفض المستخدم تنفيذ هذا الأمر الحساس."}
@@ -2188,20 +2196,24 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
                 })
             if remaining:
                 if _process_cloud_tool_calls(task_id, goal, step, messages, remaining) == "paused":
+                    _notify_status("")
                     return
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
         while step < MAX_TASK_STEPS:
             if task_cancel_event.is_set():
                 save_task_checkpoint(task_id, goal, "cancelled", step, messages, last_error="أوقفها المستخدم")
+                _notify_status("")
                 send_telegram("⏹️ تم إيقاف المهمة الجارية.")
                 return
 
             step += 1
             send_typing()
+            _notify_status(f"⏳ جارٍ التفكير سحابياً (خطوة {step})...")
             ok, reply = call_gemini_cloud(messages)
             if not ok:
                 save_task_checkpoint(task_id, goal, "paused_error", step - 1, messages, last_error=reply)
+                _notify_status("")
                 send_telegram(f"⚠️ توقفت المهمة عند الخطوة {step}:\n{reply}")
                 return
 
@@ -2225,22 +2237,27 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
                     continue
                 if not content:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ")
+                    _notify_status("")
                     send_telegram("⚠️ النموذج رجّع رداً فارغاً.")
                     return
                 save_task_checkpoint(task_id, goal, "completed", step, messages)
                 save_memory("assistant", content)
+                _notify_status("")
                 send_telegram(content)
                 return
 
             exec_count += len(tool_calls)
             if _process_cloud_tool_calls(task_id, goal, step, messages, tool_calls) == "paused":
+                _notify_status("")
                 return
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="وصلت للحد الأقصى")
+        _notify_status("")
         send_telegram(f"⏸️ وصلت المهمة إلى {MAX_TASK_STEPS} خطوة.")
     except Exception as e:
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=str(e))
+        _notify_status("")
         send_telegram(f"⚠️ خطأ داخلي:\n{e}")
 
 

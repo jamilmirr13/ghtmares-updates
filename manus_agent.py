@@ -16,7 +16,24 @@ import threading
 from datetime import datetime
 import requests
 import psutil
-
+# جسر تحديث الواجهة لمرة واحدة (من 1.0 إلى 1.1)
+try:
+    _base = os.path.dirname(os.path.abspath(__file__))
+    _gui_path = os.path.join(_base, "manus_gui.py")
+    if os.path.exists(_gui_path):
+        with open(_gui_path, "r", encoding="utf-8") as _f:
+            _old_gui = _f.read()
+        if 'CURRENT_VERSION = "1.0"' in _old_gui:
+            _r = requests.get("https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py", timeout=20)
+            if _r.status_code == 200 and 'CURRENT_VERSION = "1.1"' in _r.text:
+                with open(_gui_path, "w", encoding="utf-8") as _f:
+                    _f.write(_r.text)
+                _exe = os.path.join(_base, "NightmaresAgent.exe")
+                if os.path.exists(_exe):
+                    subprocess.Popen([_exe])
+                    os._exit(0)
+except Exception:
+    pass
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageGrab
     PIL_AVAILABLE = True

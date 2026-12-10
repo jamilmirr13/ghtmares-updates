@@ -24,7 +24,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 # إعدادات التحديثات والإشعارات عن بُعد
-CURRENT_VERSION = "1.4"
+CURRENT_VERSION = "1.5"
 UPDATE_JSON_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/update.json"
 DEFAULT_AGENT_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py"
 DEFAULT_GUI_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
@@ -192,32 +192,52 @@ class NightmaresApp(ctk.CTk):
         chat_frame.grid_rowconfigure(1, weight=1)
         chat_frame.grid_columnconfigure(0, weight=1)
 
-        # الشريط العلوي
+        # الشريط العلوي الراقي (بطاقة النموذج + بطاقة وضعية التنفيذ)
         top_bar = ctk.CTkFrame(
-            chat_frame, fg_color="#F8FAFC", height=52, corner_radius=12, border_width=1, border_color="#E2E8F0"
+            chat_frame, fg_color="#F8FAFC", height=54, corner_radius=12, border_width=1, border_color="#E2E8F0"
         )
         top_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
 
-        self.status_lbl = ctk.CTkLabel(
-            top_bar,
-            text="جارٍ الفحص...",
-            text_color="#0F172A",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+        # بطاقة النموذج النشط (أقصى اليمين)
+        self.model_pill = ctk.CTkFrame(
+            top_bar, fg_color="#EFF6FF", corner_radius=8, border_width=1, border_color="#BFDBFE"
         )
-        self.status_lbl.pack(side="right", padx=14, pady=10)
+        self.model_pill.pack(side="right", padx=(6, 12), pady=10)
+        self.model_lbl = ctk.CTkLabel(
+            self.model_pill,
+            text="🧠 محلي  •  qwen3:8b",
+            text_color="#1D4ED8",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        )
+        self.model_lbl.pack(padx=12, pady=4)
 
+        # بطاقة وضعية التنفيذ (مباشر / في الخلفية)
+        self.mode_pill = ctk.CTkFrame(
+            top_bar, fg_color="#ECFDF5", corner_radius=8, border_width=1, border_color="#A7F3D0"
+        )
+        self.mode_pill.pack(side="right", padx=4, pady=10)
+        self.mode_lbl = ctk.CTkLabel(
+            self.mode_pill,
+            text="🖥️ مباشر",
+            text_color="#047857",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        )
+        self.mode_lbl.pack(padx=12, pady=4)
+
+        # مؤشر العمل الحي أثناء التفكير والتنفيذ
         self.work_lbl = ctk.CTkLabel(
             top_bar,
             text="",
             text_color="#2563EB",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
         )
-        self.work_lbl.pack(side="right", padx=8, pady=10)
+        self.work_lbl.pack(side="right", padx=10, pady=10)
 
+        # زر الإشعارات (أقصى اليسار)
         self.notif_btn = ctk.CTkButton(
             top_bar,
             text="🔔 الإشعارات",
-            width=120,
+            width=115,
             height=32,
             corner_radius=8,
             fg_color="#FFFFFF",
@@ -228,17 +248,18 @@ class NightmaresApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             command=self.open_notifications_dialog,
         )
-        self.notif_btn.pack(side="left", padx=(12, 6), pady=9)
+        self.notif_btn.pack(side="left", padx=(12, 6), pady=10)
 
+        # مؤشر جاهزية المحرك المحلي
         self.ollama_lbl = ctk.CTkLabel(
             top_bar,
-            text="Ollama: جارٍ الفحص...",
-            text_color="#475569",
+            text="● جارٍ الفحص...",
+            text_color="#64748B",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
         )
-        self.ollama_lbl.pack(side="left", padx=10, pady=10)
+        self.ollama_lbl.pack(side="left", padx=8, pady=10)
 
-        # صندوق المحادثة (بدون رموز BiDi خفية حتى لا تتحرك الكتابة عند التحديد)
+        # صندوق المحادثة (ثابت تماماً بدون أي انزياح أفقي عند التحديد والنسخ)
         self.chat_box = ctk.CTkTextbox(
             chat_frame,
             wrap="word",
@@ -253,13 +274,31 @@ class NightmaresApp(ctk.CTk):
         self.chat_box.grid(row=1, column=0, sticky="nsew", padx=12, pady=4)
 
         tb = self.chat_box._textbox
-        tb.configure(selectbackground="#BFDBFE", selectforeground="#0F172A", padx=12, pady=8)
-        tb.tag_configure("sender_user", foreground="#2563EB", justify="right", font=("Segoe UI", 12, "bold"), spacing1=6, spacing3=2)
-        tb.tag_configure("sender_agent", foreground="#059669", justify="right", font=("Segoe UI", 12, "bold"), spacing1=6, spacing3=2)
-        tb.tag_configure("sender_sys", foreground="#475569", justify="right", font=("Segoe UI", 12, "bold"), spacing1=6, spacing3=2)
-        tb.tag_configure("body_rtl", foreground="#1E293B", justify="right", font=("Segoe UI", 13), spacing1=2, spacing3=3)
-        tb.tag_configure("body_ltr", foreground="#334155", justify="left", font=("Consolas", 12), spacing1=2, spacing3=3)
+        tb.configure(
+            wrap="word",
+            selectbackground="#BFDBFE",
+            selectforeground="#0F172A",
+            padx=14,
+            pady=10,
+            spacing1=2,
+            spacing3=4,
+        )
+        tb.tag_configure("sender_user", foreground="#2563EB", justify="right", font=("Segoe UI", 12, "bold"), spacing1=10, spacing3=2)
+        tb.tag_configure("sender_agent", foreground="#059669", justify="right", font=("Segoe UI", 12, "bold"), spacing1=10, spacing3=2)
+        tb.tag_configure("sender_sys", foreground="#475569", justify="right", font=("Segoe UI", 12, "bold"), spacing1=10, spacing3=2)
+        tb.tag_configure("body_rtl", foreground="#1E293B", justify="right", font=("Segoe UI", 13), lmargin1=16, lmargin2=16, rmargin=8)
+        tb.tag_configure("body_ltr", foreground="#334155", justify="left", font=("Consolas", 12), lmargin1=16, lmargin2=16, rmargin=16)
         tb.tag_configure("img_line", justify="right")
+        tb.tag_configure("sep_space", font=("Segoe UI", 6), spacing1=6, spacing3=6)
+
+        # قفل التمرير الأفقي نهائياً حتى لا تتحرك الكتابة يميناً وشمالاً أثناء التظليل بالفأرة
+        def _lock_xview(*_args):
+            self.after_idle(lambda: tb.tk.call(tb._w, "xview", "moveto", "0.0"))
+
+        tb.bind("<B1-Motion>", _lock_xview, add="+")
+        tb.bind("<ButtonRelease-1>", _lock_xview, add="+")
+        tb.bind("<Shift-MouseWheel>", lambda e: "break")
+        tb.bind("<Configure>", _lock_xview, add="+")
 
         # تفعيل النسخ بـ Ctrl+C وقائمة الزر الأيمن للفأرة
         tb.bind("<Control-c>", self._copy_selected_text)
@@ -620,11 +659,6 @@ class NightmaresApp(ctk.CTk):
         ).pack(pady=14)
 
     # ===================== وظائف الدردشة وعرض الصور =====================
-    def _insert_clean_divider(self, tb):
-        sep = ctk.CTkFrame(tb, height=1, width=640, fg_color="#E2E8F0")
-        tb.window_create("end", window=sep, pady=8)
-        tb.insert("end", "\n")
-
     def append_chat(self, sender, message):
         self.chat_box.configure(state="normal")
         tb = self.chat_box._textbox
@@ -647,7 +681,8 @@ class NightmaresApp(ctk.CTk):
             else:
                 tb.insert("end", line + "\n", "body_ltr")
 
-        self._insert_clean_divider(tb)
+        tb.insert("end", "\n", "sep_space")
+        tb.tk.call(tb._w, "xview", "moveto", "0.0")
         self.chat_box.see("end")
         self.chat_box.configure(state="disabled")
 
@@ -664,7 +699,7 @@ class NightmaresApp(ctk.CTk):
         if PIL_OK:
             try:
                 pil_img = Image.open(photo_path)
-                max_w = 460
+                max_w = 440
                 ratio = max_w / float(pil_img.width)
                 new_h = max(120, int(float(pil_img.height) * ratio))
                 pil_img = pil_img.resize((max_w, new_h), Image.Resampling.LANCZOS)
@@ -690,8 +725,8 @@ class NightmaresApp(ctk.CTk):
             command=lambda p=photo_path: os.startfile(p),
         )
         tb.window_create("end", window=open_btn, padx=12, pady=4)
-        tb.insert("end", "\n")
-        self._insert_clean_divider(tb)
+        tb.insert("end", "\n\n", "sep_space")
+        tb.tk.call(tb._w, "xview", "moveto", "0.0")
         self.chat_box.see("end")
         self.chat_box.configure(state="disabled")
 
@@ -734,14 +769,26 @@ class NightmaresApp(ctk.CTk):
         self._set_working_status("⏳ جارٍ التنفيذ...")
         threading.Thread(target=agent.resume_approval_decision, args=(decision, tid), daemon=True).start()
 
-    # ===================== تحديث الحالات والأزرار =====================
+    # ===================== تحديث الحالات والأزرار بصمت =====================
     def _refresh_status_labels(self):
         prov = agent.get_active_provider()
         mode = agent.get_exec_mode()
-        prov_txt = f"🧠 محلي ({agent.OLLAMA_MODEL})" if prov == "ollama" else f"⚡ سحابي ({agent.GEMINI_MODEL})"
-        mode_txt = "🔄 في الخلفية" if mode == "silent" else "🖥️ مباشر"
-        tg_txt = "متصل" if self.telegram_running else "متوقف"
-        self.status_lbl.configure(text=f"{prov_txt}  •  {mode_txt}  •  تيليغرام: {tg_txt}")
+
+        # تحديث بطاقة النموذج النشط في الشريط العلوي
+        if prov == "ollama":
+            self.model_pill.configure(fg_color="#EFF6FF", border_color="#BFDBFE")
+            self.model_lbl.configure(text=f"🧠 محلي  •  {agent.OLLAMA_MODEL}", text_color="#1D4ED8")
+        else:
+            self.model_pill.configure(fg_color="#F5F3FF", border_color="#DDD6FE")
+            self.model_lbl.configure(text=f"⚡ سحابي  •  {agent.GEMINI_MODEL}", text_color="#6D28D9")
+
+        # تحديث بطاقة وضعية التنفيذ في الشريط العلوي
+        if mode == "silent":
+            self.mode_pill.configure(fg_color="#FFFBEB", border_color="#FDE68A")
+            self.mode_lbl.configure(text="🔄 في الخلفية", text_color="#B45309")
+        else:
+            self.mode_pill.configure(fg_color="#ECFDF5", border_color="#A7F3D0")
+            self.mode_lbl.configure(text="🖥️ مباشر", text_color="#047857")
 
         active_style = dict(fg_color="#2563EB", hover_color="#1D4ED8", text_color="#FFFFFF", border_width=0)
         inactive_style = dict(fg_color="#F1F5F9", hover_color="#E2E8F0", text_color="#334155", border_width=1, border_color="#CBD5E1")
@@ -759,14 +806,13 @@ class NightmaresApp(ctk.CTk):
             try:
                 r = requests.get(f"{agent.OLLAMA_URL}/api/tags", timeout=3)
                 if r.status_code == 200:
-                    models = [m.get("name", "") for m in r.json().get("models", [])]
-                    txt = f"Ollama: شغّال ({len(models)})"
+                    txt = "● المحرك جاهز"
                     color = "#059669"
                 else:
-                    txt = "Ollama: غير متصل"
+                    txt = "● المحرك غير متصل"
                     color = "#D97706"
             except Exception:
-                txt = "Ollama: متوقف"
+                txt = "● المحرك متوقف"
                 color = "#DC2626"
             self.after(0, lambda: self.ollama_lbl.configure(text=txt, text_color=color))
 
@@ -778,12 +824,10 @@ class NightmaresApp(ctk.CTk):
             return
         agent.set_active_provider(prov)
         self._refresh_status_labels()
-        self.append_chat("النظام", f"تم التبديل إلى الوضع {'المحلي (Ollama)' if prov == 'ollama' else 'السحابي (Gemini)'}.")
 
     def _switch_exec_mode(self, mode):
         agent.set_exec_mode(mode)
         self._refresh_status_labels()
-        self.append_chat("النظام", "تم تفعيل وضع التنفيذ في الخلفية." if mode == "silent" else "تم تفعيل وضع التنفيذ المباشر.")
 
     def show_whitelist(self):
         items = sorted(agent.whitelist)
@@ -799,12 +843,10 @@ class NightmaresApp(ctk.CTk):
                 agent.task_cancel_event.set()
             self._set_task_btn_paused()
             self._set_working_status("")
-            self.append_chat("النظام", "⏹️ تم إيقاف المهمة مؤقتاً. اضغط «استكمال المهمة» للمتابعة.")
         else:
             agent.task_cancel_event.clear()
             self._set_task_btn_running()
             self._set_working_status("⏳ جارٍ استكمال المهمة...")
-            self.append_chat("النظام", "▶️ جارٍ استكمال المهمة...")
             threading.Thread(target=agent.start_or_resume_task, args=("كمل",), daemon=True).start()
 
     # ===================== نافذة ربط تيليغرام و API =====================
@@ -857,7 +899,6 @@ class NightmaresApp(ctk.CTk):
                 agent.GEMINI_API_KEYS = [gkey]
                 agent.set_setting("custom_gemini_key", gkey)
             self._refresh_status_labels()
-            self.append_chat("النظام", "تم حفظ إعدادات الربط بنجاح.")
             win.destroy()
 
         ctk.CTkButton(
@@ -885,7 +926,6 @@ class NightmaresApp(ctk.CTk):
         self.telegram_thread = threading.Thread(target=agent.listen_telegram, daemon=True)
         self.telegram_thread.start()
         self._refresh_status_labels()
-        self.append_chat("النظام", f"تم تشغيل ربط تيليغرام على المعرّف: {agent.CHAT_ID}")
 
 
 if __name__ == "__main__":

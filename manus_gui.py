@@ -21,7 +21,7 @@ else:
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-CURRENT_VERSION = "3.0"
+CURRENT_VERSION = "3.1"
 UPDATE_JSON_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/update.json"
 DEFAULT_AGENT_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py"
 DEFAULT_GUI_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
@@ -80,8 +80,8 @@ class AppState:
             resolved_alerts = [m["net_alert_id"] for m in self.messages if m.get("net_alert_id") and m.get("net_resolved")]
             has_update = bool(
                 self.latest_update
-                and self.latest_update.get("version")
-                and self.latest_update.get("version") != CURRENT_VERSION
+                and str(self.latest_update.get("version", "")).strip()
+                and str(self.latest_update.get("version", "")).strip() != CURRENT_VERSION
             )
             return {
                 "version": CURRENT_VERSION,
@@ -147,12 +147,65 @@ def _check_ollama_async():
 def _check_updates_async():
     def _worker():
         try:
-            r = requests.get(UPDATE_JSON_URL, timeout=6)
+            r = requests.get(UPDATE_JSON_URL, params={"t": int(time.time())}, timeout=8)
             if r.status_code == 200:
                 STATE.latest_update = r.json()
         except Exception:
             pass
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def _download_raw_file(url):
+    clean_url = str(url or "").strip()
+    if not clean_url.startswith(("http://", "https://")):
+        raise ValueError(f"رابط غير صالح: {clean_url}")
+    sep = "&" if "?" in clean_url else "?"
+    resp = requests.get(f"{clean_url}{sep}t={int(time.time())}", timeout=30)
+    resp.raise_for_status()
+    txt = resp.text
+    if not txt or len(txt.strip()) < 200:
+        raise ValueError("الملف المحمّل فارغ أو غير مكتمل.")
+    return txt
+
+
+def _install_update_and_restart():
+    upd = STATE.latest_update or {}
+    agent_url = upd.get("agent_url") or DEFAULT_AGENT_URL
+    gui_url = upd.get("gui_url") or DEFAULT_GUI_URL
+
+    agent_code = _download_raw_file(agent_url)
+    gui_code = _download_raw_file(gui_url)
+
+    STATE.updating = True
+
+    agent_target = os.path.join(BASE_DIR, "manus_agent.py")
+    gui_target = os.path.join(BASE_DIR, "manus_gui.py")
+
+    tmp_agent = agent_target + ".tmp"
+    tmp_gui = gui_target + ".tmp"
+
+    with open(tmp_agent, "w", encoding="utf-8") as f:
+        f.write(agent_code)
+    with open(tmp_gui, "w", encoding="utf-8") as f:
+        f.write(gui_code)
+
+    os.replace(tmp_agent, agent_target)
+    os.replace(tmp_gui, gui_target)
+
+    # إطلاق عملية إعادة التشغيل بعد مهلة قصيرة ثم إغلاق العملية الحالية
+    def _launch_new_instance():
+        time.sleep(1.0)
+        try:
+            if getattr(sys, "frozen", False):
+                subprocess.Popen([sys.executable], cwd=BASE_DIR, close_fds=True)
+            else:
+                subprocess.Popen([sys.executable, gui_target], cwd=BASE_DIR, close_fds=True)
+        except Exception:
+            pass
+        time.sleep(0.4)
+        os._exit(0)
+
+    threading.Thread(target=_launch_new_instance, daemon=True).start()
 
 
 def _setup_agent_bridge():
@@ -247,6 +300,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     cursor: pointer; transition: 0.15s ease; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   }
   .btn:active { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.65; cursor: not-allowed; }
   .btn-blue { background: var(--blue); color: #fff; }
   .btn-blue:hover { background: var(--blue-dark); }
   .btn-green { background: var(--green); color: #fff; }
@@ -468,6 +522,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 let lastMsgId = 0;
 let renderedIds = new Set();
 let currentState = null;
+let isInstallingUpdate = false;
 
 async function api(path, payload) {
   const opts = payload !== undefined
@@ -644,6 +699,7 @@ function updateUI(st) {
 }
 
 async function pollState() {
+  if (isInstallingUpdate) return;
   try {
     const st = await api("/api/state?since=" + lastMsgId);
     updateUI(st);
@@ -718,6 +774,8 @@ function openUpdateModal() {
   const st = currentState;
   const applyBtn = document.getElementById("updApplyBtn");
   const checkBtn = document.getElementById("updCheckBtn");
+  applyBtn.disabled = false;
+  applyBtn.textContent = "⬇️ تحميل وتثبيت التحديث الآن";
   if (st && st.has_update && st.update_info) {
     document.getElementById("updTitle").textContent = `🔔 ${st.update_info.title || "تحديث جديد"} (v${st.update_info.version})`;
     document.getElementById("updBody").textContent = st.update_info.message || "يتوفر إصدار جديد جاهز للتثبيت.";
@@ -742,14 +800,27 @@ async function applyUpdate() {
   const btn = document.getElementById("updApplyBtn");
   btn.disabled = true;
   btn.textContent = "⏳ جارٍ التحميل والتثبيت...";
-  const res = await api("/api/apply_update", {});
-  if (res.ok) {
-    alert("تم تثبيت التحديث الجديد بنجاح! سيتم إعادة تشغيل التطبيق الآن.");
-    window.close();
-  } else {
-    alert("فشل التحديث: " + (res.error || "خطأ غير معروف"));
-    btn.disabled = false;
-    btn.textContent = "⬇️ تحميل وتثبيت التحديث الآن";
+  isInstallingUpdate = true;
+  try {
+    const res = await api("/api/apply_update", {});
+    if (res.ok) {
+      document.getElementById("updBody").textContent = "تم تثبيت التحديث بنجاح! جارٍ إعادة التشغيل...";
+      setTimeout(() => {
+        window.open("", "_self");
+        window.close();
+      }, 1100);
+    } else {
+      isInstallingUpdate = false;
+      alert("فشل التحديث: " + (res.error || "خطأ غير معروف"));
+      btn.disabled = false;
+      btn.textContent = "⬇️ تحميل وتثبيت التحديث الآن";
+    }
+  } catch (e) {
+    // إذا أُعيد تشغيل الخادم أثناء الاستجابة نعتبر التحديث قد بدأ
+    setTimeout(() => {
+      window.open("", "_self");
+      window.close();
+    }, 1000);
   }
 }
 
@@ -770,11 +841,15 @@ msgInput.addEventListener("input", () => {
 });
 
 window.addEventListener("beforeunload", () => {
+  if (isInstallingUpdate) return;
   try { navigator.sendBeacon("/api/closing", "{}"); } catch (e) {}
 });
 
 setInterval(pollState, 750);
-setInterval(() => { fetch("/api/ping").catch(() => {}); }, 2500);
+setInterval(() => {
+  if (isInstallingUpdate) return;
+  fetch("/api/ping").catch(() => {});
+}, 2500);
 pollState();
 </script>
 </body>
@@ -821,14 +896,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
 
         if p == "/api/ping":
-            STATE.client_connected = True
-            STATE.last_ping = time.time()
+            if not STATE.updating:
+                STATE.client_connected = True
+                STATE.last_ping = time.time()
             self._send_json({"ok": True})
             return
 
         if p == "/api/state":
-            STATE.client_connected = True
-            STATE.last_ping = time.time()
+            if not STATE.updating:
+                STATE.client_connected = True
+                STATE.last_ping = time.time()
             since = int((qs.get("since") or ["0"])[0])
             self._send_json(STATE.snapshot(since_id=since))
             return
@@ -970,37 +1047,17 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
 
         if p == "/api/apply_update":
-            upd = STATE.latest_update or {}
-            agent_url = upd.get("agent_url") or DEFAULT_AGENT_URL
-            gui_url = upd.get("gui_url") or DEFAULT_GUI_URL
             try:
-                STATE.updating = True
-                r_agent = requests.get(agent_url, timeout=25)
-                if r_agent.status_code == 200 and len(r_agent.text) > 500:
-                    with open(os.path.join(BASE_DIR, "manus_agent.py"), "w", encoding="utf-8") as f:
-                        f.write(r_agent.text)
-                r_gui = requests.get(gui_url, timeout=25)
-                if r_gui.status_code == 200 and len(r_gui.text) > 500:
-                    with open(os.path.join(BASE_DIR, "manus_gui.py"), "w", encoding="utf-8") as f:
-                        f.write(r_gui.text)
+                _install_update_and_restart()
                 self._send_json({"ok": True})
-
-                def _restart():
-                    time.sleep(0.8)
-                    if getattr(sys, "frozen", False):
-                        subprocess.Popen([sys.executable])
-                    else:
-                        subprocess.Popen([sys.executable] + sys.argv)
-                    os._exit(0)
-
-                threading.Thread(target=_restart, daemon=True).start()
             except Exception as e:
                 STATE.updating = False
                 self._send_json({"ok": False, "error": str(e)})
             return
 
         if p == "/api/closing":
-            STATE.last_ping = time.time() - 5.0
+            if not STATE.updating:
+                STATE.last_ping = time.time() - 5.0
             self._send_json({"ok": True})
             return
 

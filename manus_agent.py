@@ -51,6 +51,7 @@ except ImportError:
 
 try:
     import openpyxl
+    from openpyxl.styles import Font, Alignment
     OPENPYXL_AVAILABLE = True
 except ImportError:
     OPENPYXL_AVAILABLE = False
@@ -70,6 +71,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 MAX_TASK_STEPS = 25
 MAX_PROMISE_NUDGES = 3
+MAX_SELF_HEAL = 4
 SHELL_TIMEOUT = 180
 OLLAMA_TIMEOUT = 360
 RECENT_MEMORY_LIMIT = 4
@@ -192,7 +194,7 @@ ACTION_GOAL_REGEX = re.compile(
 
 PROMISE_OR_FAKE_DONE_REGEX = re.compile(
     r"(تم\s+إنشاء|تم\s+انشاء|تم\s+فتح|تم\s+إغلاق|تم\s+حذف|تم\s+تنفيذ|تم\s+تشغيل|تم\s+إرسال|تم\s+التقاط|"
-    r"سأقوم|سأفتح|سأنشئ|دقيقة\s+برك|راني\s+رايح|راح\s+ندير|درتهولك|صاوبتلك)",
+    r"سأقوم|سأفتح|سأنشئ|سأحاول|بتصحيحه|حاول\s+إنشاء|دقيقة\s+برك|راني\s+رايح|راح\s+ندير|درتهولك|صاوبتلك)",
     re.IGNORECASE,
 )
 
@@ -703,8 +705,8 @@ def _write_valid_xlsx(target_path, content_text):
     if not lines:
         ws.append(["البيان", "القيمة"])
     else:
-        for ln in lines:
-            sep = "\t" if "\t" in ln else ("|" if "|" in ln else ("," if "," in ln else None))
+        for r_idx, ln in enumerate(lines, start=1):
+            sep = "\t" if "\t" in ln else ("|" if "|" in ln else (";" if ";" in ln else ("," if "," in ln else None)))
             cells = [c.strip() for c in ln.split(sep)] if sep else [ln]
             parsed_row = []
             for c in cells:
@@ -716,6 +718,16 @@ def _write_valid_xlsx(target_path, content_text):
                     except Exception:
                         parsed_row.append(c)
             ws.append(parsed_row)
+            for c_idx in range(1, len(parsed_row) + 1):
+                cell = ws.cell(row=r_idx, column=c_idx)
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                if r_idx == 1:
+                    cell.font = Font(bold=True)
+
+    for col in ws.columns:
+        max_len = max((len(str(c.value or "")) for c in col), default=10)
+        ws.column_dimensions[col[0].column_letter].width = max(14, min(42, max_len + 6))
+
     wb.save(target_path)
 
 
@@ -1078,7 +1090,7 @@ def tool_run_python(code):
     if DOCX_AVAILABLE:
         sandbox.update({"docx": docx, "Document": docx.Document, "OxmlElement": OxmlElement, "WD_ALIGN_PARAGRAPH": WD_ALIGN_PARAGRAPH})
     if OPENPYXL_AVAILABLE:
-        sandbox.update({"openpyxl": openpyxl, "Workbook": openpyxl.Workbook})
+        sandbox.update({"openpyxl": openpyxl, "Workbook": openpyxl.Workbook, "Font": Font, "Alignment": Alignment})
     if PIL_AVAILABLE:
         sandbox.update({"Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont, "ImageGrab": ImageGrab})
     if GUI_AVAILABLE:
@@ -1121,13 +1133,13 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "file_manager",
-            "description": "Create, read, write, append, list, mkdir, or delete real files/folders on the PC. Supports .txt, .docx (valid Word RTL), and .xlsx (valid Excel RTL) natively, verifies on disk, and refreshes Desktop immediately.",
+            "description": "Create, read, write, append, list, mkdir, or delete real files/folders on the PC. Supports .txt, .docx (valid Word RTL), and .xlsx (valid Excel RTL with formulas) natively, verifies on disk, and refreshes Desktop immediately.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "write", "append", "read", "list", "mkdir", "delete", "exists"]},
-                    "path": {"type": "string", "description": "Filename (e.g. 'طلب_عطلة.docx' or 'مفكرة.txt') or full path."},
-                    "content": {"type": "string", "description": "Text content for create/write/append."},
+                    "path": {"type": "string", "description": "Filename (e.g. 'طلب_عطلة.docx' or 'مصاريف_المكتب.xlsx') or full path."},
+                    "content": {"type": "string", "description": "Text content for .txt/.docx, or rows separated by newlines and columns separated by | for .xlsx (e.g. 'البيان | السعر\\nأوراق | 1500\\nالمجموع | =SUM(B2:B2)')."},
                     "location": {"type": "string", "enum": ["desktop", "workspace", "downloads", "documents"], "description": "Base folder if path is relative (default: desktop)."},
                     "open_after": {"type": "boolean", "description": "Set true to open the file after creating it."},
                 },
@@ -1185,7 +1197,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "run_python",
-            "description": "Execute a Python 3 script inside the embedded runtime for advanced Excel formulas (=SUM, =IF), complex Word formatting, ZIP archives, or data processing. Preloaded: DESKTOP, WORKSPACE, Document, Workbook.",
+            "description": "Execute a Python 3 script inside the embedded runtime for advanced tasks. Preloaded: DESKTOP, WORKSPACE, Document, Workbook.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1264,12 +1276,11 @@ def _build_system_prompt():
 
 قواعد صارمة لا يجوز مخالفتها أبداً:
 1. اللغة: تفهم الدارجة الجزائرية والعربية الفصحى بطلاقة، وترد دائماً باللغة العربية الفصحى السلسة والواضحة حصراً. يُمنع منعاً باتاً استخدام أي كلمات روسية أو صينية أو لهجة مصرية.
-2. التنفيذ الحقيقي فقط: إذا طلب المستخدم أي إجراء على الحاسوب (إنشاء مفكرة/ملف، فتح أو غلق برنامج، لقطة شاشة، فحص مواصفات، أمر CMD...)، يجب عليك استدعاء الأداة المناسبة فوراً. يُمنع منعاً باتاً ادّعاء أنك نفذت شيئاً دون استدعاء أداة وتلقي نتيجة ok=true.
-3. لإنشاء ملف نصي أو مستند Word (.docx): استدعِ `file_manager` بالقيم `action="create"`, `location="desktop"`, `open_after=true` مع الاسم والمحتوى الكامل.
-4. لملفات Excel (.xlsx) التي تحتاج معادلات (=SUM أو =IF): استدعِ `run_python` واستخدم `Workbook` المدمجة مع `ws.views.sheetView[0].rightToLeft = True` واحفظ الملف في `DESKTOP`.
-5. لأخذ لقطة شاشة: استدعِ `screen_control` بالقيمة `action="screenshot"`.
-6. لأوامر النظام ومعلومات الجهاز والشبكة: استدعِ `run_cmd` بأمر PowerShell أو CMD مباشر.
-7. بعد نجاح الأداة، أبلغ المستخدم باختصار وصدق بما تم فعلياً."""
+2. التنفيذ الحقيقي فقط: إذا طلب المستخدم أي إجراء على الحاسوب، يجب عليك استدعاء الأداة المناسبة فوراً. يُمنع منعاً باتاً كتابة جمل مثل «سأقوم بتصحيحه» أو «تم الإنشاء» دون استدعاء أداة وتلقي نتيجة ok=true.
+3. لإنشاء ملف نصي (.txt) أو مستند Word (.docx) أو جدول Excel (.xlsx): استدعِ `file_manager` بالقيم `action="create"`, `location="desktop"`, `open_after=true`. في ملفات Excel افصل الأعمدة بعلامة `|` والأسطر بسطر جديد، واستعمل معادلات إكسل مثل `=SUM(B2:B5)` مباشرة.
+4. لأخذ لقطة شاشة: استدعِ `screen_control` بالقيمة `action="screenshot"`.
+5. لأوامر النظام ومعلومات الجهاز والشبكة: استدعِ `run_cmd` بأمر PowerShell أو CMD مباشر.
+6. بعد نجاح الأداة، أبلغ المستخدم باختصار وصدق بما تم فعلياً."""
 
 
 # ===================== طبقة الاتصال بالنماذج =====================
@@ -1329,23 +1340,19 @@ def _format_messages_for_ollama(messages):
     out = []
     for m in messages:
         role = m.get("role", "user")
-        msg = {"role": role, "content": m.get("content") or ""}
+        content = m.get("content") or ""
         if role == "assistant" and m.get("tool_calls"):
-            tcs = []
-            for tc in m["tool_calls"]:
-                args = tc["function"]["arguments"]
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except Exception:
-                        args = {}
-                tcs.append({
-                    "function": {"name": tc["function"]["name"], "arguments": args if isinstance(args, dict) else {}}
-                })
-            msg["tool_calls"] = tcs
-        if role == "tool" and m.get("name"):
-            msg["tool_name"] = m["name"]
-        out.append(msg)
+            tcs_txt = "\n".join(
+                f'<tool_call>{json.dumps({"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}, ensure_ascii=False)}</tool_call>'
+                for tc in m["tool_calls"]
+            )
+            content = f"{content}\n{tcs_txt}".strip()
+            out.append({"role": "assistant", "content": content})
+        elif role == "tool":
+            tname = m.get("name", "tool")
+            out.append({"role": "user", "content": f"[نتيجة الأداة {tname}]:\n{content}"})
+        else:
+            out.append({"role": role if role in ("system", "user", "assistant") else "user", "content": content})
     return out
 
 
@@ -1383,53 +1390,54 @@ def _format_messages_for_openai(messages):
 
 def call_ollama_agent(messages):
     ollama_msgs = _format_messages_for_ollama(messages)
+    tools_guide = (
+        "\n\n[الأدوات المتاحة للاستدعاء — أخرج كتلة <tool_call> واحدة فقط بصيغة JSON عند الحاجة لتنفيذ فعل]:\n"
+        '1) إنشاء/قراءة/حذف ملف (.txt, .docx, .xlsx): <tool_call>{"name": "file_manager", "arguments": {"action": "create", "path": "اسم_الملف", "content": "المحتوى", "location": "desktop", "open_after": true}}</tool_call>\n'
+        '2) أمر CMD / PowerShell: <tool_call>{"name": "run_cmd", "arguments": {"command": "الأمر"}}</tool_call>\n'
+        '3) فتح/إغلاق برنامج أو نافذة: <tool_call>{"name": "app_control", "arguments": {"action": "open", "target": "اسم_البرنامج"}}</tool_call>\n'
+        '4) لقطة شاشة أو خلفية: <tool_call>{"name": "screen_control", "arguments": {"action": "screenshot"}}</tool_call>\n'
+        '5) سكربت بايثون مدمج: <tool_call>{"name": "run_python", "arguments": {"code": "الكود"}}</tool_call>\n'
+    )
+    if ollama_msgs and ollama_msgs[0].get("role") == "system":
+        ollama_msgs[0] = dict(ollama_msgs[0], content=ollama_msgs[0]["content"] + tools_guide)
+
     payload = {
         "model": OLLAMA_MODEL,
         "messages": ollama_msgs,
-        "tools": TOOLS_SCHEMA,
         "stream": False,
         "think": False,
         "keep_alive": -1,
         "options": {
-            "num_ctx": 6144,
-            "num_predict": 1500,
-            "temperature": 0.25,
+            "num_ctx": 4096,
+            "num_predict": 1200,
+            "temperature": 0.35,
             "top_p": 0.9,
-            "repeat_penalty": 1.05,
+            "repeat_penalty": 1.18,
+            "repeat_last_n": 256,
         },
     }
     try:
         r = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=OLLAMA_TIMEOUT)
+
+        if r.status_code == 500 and len(ollama_msgs) > 2:
+            retry_payload = dict(payload)
+            retry_payload["messages"] = [ollama_msgs[0], ollama_msgs[-1]]
+            retry_payload["options"] = dict(payload["options"], temperature=0.5, repeat_penalty=1.22)
+            r = requests.post(f"{OLLAMA_URL}/api/chat", json=retry_payload, timeout=OLLAMA_TIMEOUT)
+
         if r.status_code != 200:
             return False, f"خطأ Ollama ({r.status_code}): {r.text[:250]}"
 
         msg = r.json().get("message", {})
         raw_content = re.sub(r"<think>.*?</think>\s*", "", (msg.get("content") or ""), flags=re.DOTALL).strip()
 
-        norm_calls = []
-        for tc in (msg.get("tool_calls") or []):
-            fn = tc.get("function") or {}
-            args = fn.get("arguments", {})
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except Exception:
-                    args = {}
-            if fn.get("name"):
-                norm_calls.append({
-                    "id": tc.get("id") or f"call_{uuid.uuid4().hex[:8]}",
-                    "type": "function",
-                    "function": {"name": fn["name"], "arguments": args if isinstance(args, dict) else {}},
-                })
-
-        if not norm_calls:
-            norm_calls = _parse_fallback_tool_calls_from_text(raw_content)
+        norm_calls = _parse_fallback_tool_calls_from_text(raw_content)
 
         if not norm_calls and _has_foreign_script(raw_content):
             fix_payload = dict(payload)
-            fix_payload["tools"] = []
-            fix_payload["messages"] = ollama_msgs + [
-                {"role": "assistant", "content": raw_content},
+            fix_payload["messages"] = [
+                ollama_msgs[0],
+                ollama_msgs[-1],
                 {"role": "user", "content": "أعد صياغة ردك باللغة العربية الفصحى فقط دون أي كلمات أجنبية."},
             ]
             r2 = requests.post(f"{OLLAMA_URL}/api/chat", json=fix_payload, timeout=OLLAMA_TIMEOUT)
@@ -1509,9 +1517,9 @@ def call_gemini_cloud(messages):
     return False, last_err
 
 
-# ===================== محرك التنفيذ الموحد =====================
-def _needs_real_tool_execution(reply_text, goal, exec_count):
-    if exec_count > 0:
+# ===================== محرك التنفيذ الموحد مع الإصلاح الذاتي =====================
+def _needs_real_tool_execution(reply_text, goal, success_count):
+    if success_count > 0:
         return False
     txt = (reply_text or "").strip()
     if not txt:
@@ -1524,6 +1532,8 @@ def _needs_real_tool_execution(reply_text, goal, exec_count):
 
 
 def _process_tool_calls(task_id, goal, step, messages, calls):
+    step_success = 0
+    last_err = ""
     for idx, tc in enumerate(calls):
         fn_name = tc["function"]["name"]
         fn_args = tc["function"]["arguments"]
@@ -1540,25 +1550,32 @@ def _process_tool_calls(task_id, goal, step, messages, calls):
                 f"🛡️ فلتر الأمان أوقف إجراءً حساساً قبل التنفيذ:\n• السبب: {reason}\n\n{preview}\n\nهل توافق على تنفيذه؟",
                 reply_markup=kb,
             )
-            return "paused"
+            return "paused", step_success, last_err
 
         ar_label = TOOL_LABELS_AR.get(fn_name, fn_name)
         _notify_status(f"⚙️ جارٍ التنفيذ: {ar_label}...")
         result = execute_tool(fn_name, fn_args)
+        if result.get("ok"):
+            step_success += 1
+        else:
+            last_err = result.get("stderr") or result.get("error") or "فشل تنفيذ الأداة"
+
         messages.append({
             "role": "tool",
             "tool_call_id": tc["id"],
             "name": fn_name,
             "content": json.dumps(result, ensure_ascii=False)[:3500],
         })
-    return "continue"
+    return "continue", step_success, last_err
 
 
 def run_unified_agent_loop(task_id, goal, messages, start_step=0, initial_pending_calls=None, first_call_decision=None):
     task_cancel_event.clear()
     step = start_step
-    exec_count = 0
+    success_count = 0
+    error_retries = 0
     nudges = 0
+    last_tool_error = ""
 
     try:
         if initial_pending_calls:
@@ -1568,9 +1585,10 @@ def run_unified_agent_loop(task_id, goal, messages, start_step=0, initial_pendin
                 fn_name = tc0["function"]["name"]
                 fn_args = tc0["function"]["arguments"]
                 if first_call_decision == "approve":
-                    exec_count += 1
                     _notify_status(f"⚙️ جارٍ التنفيذ: {TOOL_LABELS_AR.get(fn_name, fn_name)}...")
                     result = execute_tool(fn_name, fn_args)
+                    if result.get("ok"):
+                        success_count += 1
                 else:
                     result = {"ok": False, "error": "رفض المستخدم تنفيذ هذا الإجراء الحساس."}
                 messages.append({
@@ -1580,7 +1598,11 @@ def run_unified_agent_loop(task_id, goal, messages, start_step=0, initial_pendin
                     "content": json.dumps(result, ensure_ascii=False)[:3500],
                 })
             if remaining:
-                if _process_tool_calls(task_id, goal, step, messages, remaining) == "paused":
+                st, ok_c, err_s = _process_tool_calls(task_id, goal, step, messages, remaining)
+                success_count += ok_c
+                if err_s:
+                    last_tool_error = err_s
+                if st == "paused":
                     return
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
@@ -1614,13 +1636,19 @@ def run_unified_agent_loop(task_id, goal, messages, start_step=0, initial_pendin
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
             if not tool_calls:
-                if _needs_real_tool_execution(content, goal, exec_count) and nudges < MAX_PROMISE_NUDGES:
+                if _needs_real_tool_execution(content, goal, success_count) and nudges < MAX_PROMISE_NUDGES:
                     nudges += 1
                     messages.append({
                         "role": "user",
-                        "content": "[تنبيه النظام]: لم تستدعِ أي أداة بعد! ممنوع ادّعاء التنفيذ بالكتابة فقط. استدعِ الأداة المناسبة الآن (file_manager أو run_cmd أو app_control أو screen_control أو run_python) لتنفيذ طلب المستخدم فعلياً.",
+                        "content": "[تنبيه النظام]: لم ينجح تنفيذ أي أداة بعد! ممنوع كتابة اعتذار أو ادّعاء التنفيذ. أخرج كتلة <tool_call> صالحة الآن لتنفيذ الطلب فعلياً (استعمل file_manager أو run_cmd).",
                     })
                     continue
+
+                if success_count == 0 and last_tool_error:
+                    save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=last_tool_error)
+                    _notify_status("")
+                    send_telegram(f"⚠️ تعذر تنفيذ الأمر بسبب خطأ تقني:\n{last_tool_error[:700]}")
+                    return
 
                 if not content:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ")
@@ -1634,9 +1662,26 @@ def run_unified_agent_loop(task_id, goal, messages, start_step=0, initial_pendin
                 send_telegram(content)
                 return
 
-            exec_count += len(tool_calls)
-            if _process_tool_calls(task_id, goal, step, messages, tool_calls) == "paused":
+            st, ok_c, err_s = _process_tool_calls(task_id, goal, step, messages, tool_calls)
+            if st == "paused":
                 return
+
+            if ok_c > 0:
+                success_count += ok_c
+                error_retries = 0
+            else:
+                error_retries += 1
+                last_tool_error = err_s
+                if error_retries >= MAX_SELF_HEAL:
+                    save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=last_tool_error)
+                    _notify_status("")
+                    send_telegram(f"⚠️ فشل التنفيذ بعد {MAX_SELF_HEAL} محاولات إصلاح:\n{last_tool_error[:700]}")
+                    return
+                messages.append({
+                    "role": "user",
+                    "content": f"[فشل التنفيذ - محاولة {error_retries}/{MAX_SELF_HEAL}]: أصلح الخطأ فوراً وأخرج <tool_call> بديل وصحيح الآن بدون كلام جانبي.",
+                })
+
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="بلغ الحد الأقصى للخطوات")

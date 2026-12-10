@@ -1,7 +1,7 @@
 {
-  "version": "2.0",
-  "title": "النسخة الاحترافية المستقرة",
-  "message": "محرك أدوات أصلي مع تحكم كامل عبر CMD وتحقق فعلي على القرص، وواجهة بطاقات ثابتة مع زر نسخ مباشر.",
-  "agent_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py",
-  "gui_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
+  "version": "3.0",
+  "title": "الواجهة الاحترافية الجديدة ومحرك Office الأصلي",
+  "message": "ترقية جذرية إلى واجهة سطح مكتب عربية RTL أصلية (بدون تكسّر أو قفز نص، مع تحديد ونسخ جملة واحدة بحرية)، ومحرك إنشاء ملفات Word وExcel صالحة 100%.",
+  "agent_url": "[https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py](https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py)",
+  "gui_url": "[https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py](https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py)"
 }

@@ -749,10 +749,26 @@ def build_intent_hint(text):
         "مجلد", "ملف", "قرص", "workspace", "desktop", "سطح المكتب",
         "التنزيلات", "المستندات", "داخله", "داخل", "downloads", "documents",
     ))
+   def build_intent_hint(text):
+    t = (text or "").lower()
+    wants_shot = any(k in t for k in ("لقطة", "صور", "تصوير", "سكرين", "screenshot"))
+    mentions_path = any(k in t for k in (
+        "مجلد", "ملف", "قرص", "workspace", "desktop", "سطح المكتب",
+        "التنزيلات", "المستندات", "داخله", "داخل", "downloads", "documents",
+    ))
+    wants_create = any(k in t for k in ("انشأ", "أنشئ", "انشاء", "إنشاء", "اصنع", "اعمل", "دير", "اكتب", "أكتب"))
+    wants_doc = any(k in t for k in ("مستند", "ملف", "مفكرة", "نصي", "txt", "word", "وورد", "excel", "اكسل", "إكسل"))
+
     if wants_shot and mentions_path:
         return "[DIRECTIVE]: Call show_and_screenshot('target_name') ONCE."
     if wants_shot:
         return "[DIRECTIVE]: Call screenshot() ONCE to capture the screen."
+    if wants_create and wants_doc:
+        if any(k in t for k in ("وورد", "word", "docx")):
+            return '[DIRECTIVE]: Create a REAL .docx file inside DESKTOP using python-docx, save it, print(f"CREATED_OK: {path}"), and open it with os.startfile(path) if in direct mode.'
+        if any(k in t for k in ("اكسل", "إكسل", "excel", "xlsx")):
+            return '[DIRECTIVE]: Create a REAL .xlsx file inside DESKTOP using openpyxl, save it, print(f"CREATED_OK: {path}"), and open it with os.startfile(path) if in direct mode.'
+        return '[DIRECTIVE]: Create a REAL .txt file directly inside DESKTOP (e.g. path = os.path.join(DESKTOP, "مستند_جديد.txt"); open(path, "w", encoding="utf-8").write("...")) and print(f"CREATED_OK: {path}"). If in direct mode, also open it with os.startfile(path). Do NOT just open empty notepad without saving the file on DESKTOP!'
     if any(k in t for k in ("وش كاين", "ماذا يوجد", "محتوى", "محتويات", "اعرض ملفات", "قائمة الملفات")) and mentions_path:
         return "[DIRECTIVE]: Call list_folder('target_name') to inspect the exact files."
     if any(k in t for k in ("خلفية", "wallpaper")):

@@ -93,7 +93,7 @@ class NightmaresApp(ctk.CTk):
 
         # ربط مخرجات المحرك (النصوص والصور) بواجهة التطبيق + تيليغرام
         self._orig_send_telegram = agent.send_telegram
-       agent.on_screenshot_ready = lambda path, cap="": self.after(0, lambda p=path, c=cap: self.append_screenshot(p, c))
+        agent.on_screenshot_ready = lambda path, cap="": self.after(0, lambda p=path, c=cap: self.append_screenshot(p, c))
 
         for photo_fn in ("send_photo", "send_telegram_photo"):
             if hasattr(agent, photo_fn):

@@ -1,7 +1,7 @@
 {
-  "version": "1.3",
-  "title": "تفعيل التنفيذ الفوري ولقطات الشاشة المباشرة",
-  "message": "إصلاح محرك تنفيذ الأوامر المدمج وعرض لقطات الشاشة داخل المحادثة مباشرة.",
+  "version": "1.4",
+  "title": "إصلاح تحديد النص والنسخ وإنشاء المستندات",
+  "message": "إصلاح قفز الكتابة عند التحديد، تفعيل النسخ بـ Ctrl+C والزر الأيمن، وإضافة مؤشر التنفيذ الحي وإنشاء الملفات مباشرة على سطح المكتب.",
   "agent_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py",
   "gui_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
 }

@@ -195,7 +195,7 @@ class _CodeActAskUser(BaseException):
 
 
 class _ThreadLocalStream:
-    """توجيه مخرجات print داخل خيط التنفيذ فقط دون التأثير على واجهة التطبيق."""
+    """توجيه مخرجات print داخل خيط التنفيذ فقط دون التأثير على واجهة التطبيق أو تعطل النوافذ المخفية."""
     def __init__(self, orig_stream):
         self._orig = orig_stream
         self._local = threading.local()
@@ -208,7 +208,10 @@ class _ThreadLocalStream:
         if buf is not None:
             return buf.write(data)
         if self._orig:
-            return self._orig.write(data)
+            try:
+                return self._orig.write(data)
+            except Exception:
+                pass
         return len(data)
 
     def flush(self):
@@ -216,7 +219,10 @@ class _ThreadLocalStream:
         if buf is not None:
             return buf.flush()
         if self._orig:
-            return self._orig.flush()
+            try:
+                return self._orig.flush()
+            except Exception:
+                pass
 
 
 _stdout_router = _ThreadLocalStream(sys.stdout)
@@ -326,7 +332,7 @@ def _rt_set_rtl(paragraph):
 
 def _rt_set_wallpaper(image_path):
     if get_exec_mode() == "silent":
-        print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع تغيير خلفية الشاشة.")
+        print("SILENT_BLOCKED: وضع التنفيذ في الخلفية مفعّل، ممنوع تغيير خلفية الشاشة.")
         return False
     if not PIL_AVAILABLE:
         print("WALLPAPER_ERROR: مكتبة Pillow غير متوفرة.")
@@ -372,7 +378,7 @@ def _render_virtual_preview_bytes(resolved_path):
     lines = []
     if os.path.isdir(resolved_path):
         entries = sorted(os.listdir(resolved_path), key=lambda x: (not os.path.isdir(os.path.join(resolved_path, x)), x.lower()))
-        header = f"FOLDER PREVIEW (SILENT)  |  Items: {len(entries)}"
+        header = f"FOLDER PREVIEW (BACKGROUND)  |  Items: {len(entries)}"
         sub_header = resolved_path
         if not entries:
             lines.append("(Empty Folder / مجلد فارغ)")
@@ -390,7 +396,7 @@ def _render_virtual_preview_bytes(resolved_path):
     else:
         sz = os.path.getsize(resolved_path)
         sz_str = f"{sz / (1024*1024):.1f} MB" if sz >= 1024 * 1024 else f"{sz / 1024.0:.1f} KB"
-        header = f"FILE PREVIEW (SILENT)  |  Size: {sz_str}"
+        header = f"FILE PREVIEW (BACKGROUND)  |  Size: {sz_str}"
         sub_header = resolved_path
         if resolved_path.lower().endswith((".txt", ".py", ".json", ".csv", ".log", ".md", ".ini", ".bat", ".vbs")):
             try:
@@ -405,7 +411,7 @@ def _render_virtual_preview_bytes(resolved_path):
                 f"Name: {os.path.basename(resolved_path)}",
                 f"Size: {sz_str}",
                 f"Modified: {mtime}",
-                "Note: Binary file previewed silently without opening on screen.",
+                "Note: Binary file previewed in background without opening on screen.",
             ]
 
     font_title = ImageFont.load_default()
@@ -486,7 +492,7 @@ def _rt_show_and_screenshot(target):
             saved_path = os.path.join(WORKSPACE_DIR, f"preview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
             with open(saved_path, "wb") as f:
                 f.write(img_bytes)
-            cap = f"🔇 معاينة صامتة: {os.path.basename(resolved)}"
+            cap = f"🔄 معاينة في الخلفية: {os.path.basename(resolved)}"
             _emit_screenshot_to_gui(saved_path, cap)
             if _has_valid_telegram():
                 try:
@@ -522,7 +528,7 @@ def _rt_show_and_screenshot(target):
 
 def _rt_open_file(path_or_app):
     if get_exec_mode() == "silent":
-        print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع فتح برامج أو نوافذ على الشاشة.")
+        print("SILENT_BLOCKED: وضع التنفيذ في الخلفية مفعّل، ممنوع فتح برامج أو نوافذ على الشاشة.")
         return False
 
     raw = str(path_or_app or "").strip().strip('"').strip("'")
@@ -611,7 +617,7 @@ def _rt_shell(command, timeout=120):
     encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
     res = subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-        capture_output=True, text=True, timeout=int(timeout),
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=int(timeout),
         encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
     )
     out = (res.stdout or "").strip()
@@ -654,7 +660,7 @@ def _rt_ask_user(question):
 def _rt_win(action, target=""):
     act = (action or "").lower().strip()
     if get_exec_mode() == "silent" and act not in ("list", "list_windows"):
-        print(f"SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع تعديل أو إغلاق النوافذ ({act}).")
+        print(f"SILENT_BLOCKED: وضع التنفيذ في الخلفية مفعّل، ممنوع تعديل أو إغلاق النوافذ ({act}).")
         return False
 
     user32 = ctypes.windll.user32
@@ -715,7 +721,7 @@ def _rt_win(action, target=""):
 
 def _rt_type_text(text, press_enter=False):
     if get_exec_mode() == "silent":
-        print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع الكتابة على لوحة المفاتيح.")
+        print("SILENT_BLOCKED: وضع التنفيذ في الخلفية مفعّل، ممنوع الكتابة على لوحة المفاتيح.")
         return False
     if not GUI_AVAILABLE:
         print("GUI_ERROR: pyautogui غير متوفرة.")
@@ -730,7 +736,7 @@ def _rt_type_text(text, press_enter=False):
 
 def _rt_hotkey(*keys):
     if get_exec_mode() == "silent":
-        print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع إرسال اختصارات لوحة المفاتيح.")
+        print("SILENT_BLOCKED: وضع التنفيذ في الخلفية مفعّل، ممنوع إرسال اختصارات لوحة المفاتيح.")
         return False
     if not GUI_AVAILABLE:
         print("GUI_ERROR: pyautogui غير متوفرة.")
@@ -1245,7 +1251,7 @@ def _auto_deliver_new_files(before_snap, already_sent_paths):
 
 
 def _exec_python_in_process(code, is_codeact=True):
-    """تنفيذ كود بايثون مباشرة داخل المحرك المدمج دون فتح نوافذ خارجية أو إعادة تشغيل الـ exe."""
+    """تنفيذ كود بايثون مباشرة داخل المحرك المدمج دون فتح نوافذ خارجية أو إعادة تشغيل التطبيق."""
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
     before_snap = _snapshot_workspace()
     explicit_sent = []
@@ -1371,7 +1377,7 @@ def tool_run_shell(command, timeout=SHELL_TIMEOUT):
         encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
         res = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-            capture_output=True, text=True, timeout=int(timeout or SHELL_TIMEOUT),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=int(timeout or SHELL_TIMEOUT),
             encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
         )
         return {
@@ -1397,7 +1403,7 @@ def tool_show_preview_silent(target):
     saved_path = os.path.join(WORKSPACE_DIR, f"preview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
     with open(saved_path, "wb") as f:
         f.write(img_bytes)
-    cap = f"🔇 معاينة صامتة: {os.path.basename(resolved)}"
+    cap = f"🔄 معاينة في الخلفية: {os.path.basename(resolved)}"
     _emit_screenshot_to_gui(saved_path, cap)
     if _has_valid_telegram():
         try:
@@ -1421,8 +1427,7 @@ def tool_open_path(target):
         ok = _rt_open_file(target)
     finally:
         _stdout_router.set_buffer(None)
-    out = buf.getvalue().strip()
-    return {"ok": ok, "detail": out}
+    return {"ok": ok, "detail": buf.getvalue().strip()}
 
 
 def tool_set_wallpaper(image_path):
@@ -1557,7 +1562,7 @@ def tool_gui_control(action, target="", text=""):
     if is_silent and act not in ("screenshot", "see_screen", "list_windows"):
         return {
             "ok": False,
-            "error": f"الوضع الصامت مفعّل حالياً؛ ممنوع تنفيذ '{act}' على الشاشة.",
+            "error": f"وضع التنفيذ في الخلفية مفعّل حالياً؛ ممنوع تنفيذ '{act}' على الشاشة.",
         }
 
     if act == "open_path":
@@ -1628,16 +1633,16 @@ def tool_gui_control(action, target="", text=""):
 def _build_local_system_prompt():
     mode = get_exec_mode()
     mode_rule = (
-        "- وضع التنفيذ الحالي: 🔇 صامت (في الخلفية). ممنوع فتح أي نافذة أو برنامج أو لمس الشاشة؛ أنجز كل شيء في الخلفية، "
+        "- وضع التنفيذ الحالي: 🔄 في الخلفية (صامت). ممنوع فتح أي نافذة أو برنامج أو لمس الشاشة؛ أنجز كل شيء في الخلفية، "
         "وإذا طلب المستخدم تصوير مجلد أو ملف استعمل show_and_screenshot(target)."
         if mode == "silent"
         else "- وضع التنفيذ الحالي: 🖥️ مباشر (يمكنك فتح النوافذ والبرامج وتغيير الخلفية والتفاعل مع الشاشة)."
     )
     return f"""أنت مساعد ذكي ووكيل مستقل على حاسوب المستخدم بنظام ويندوز، واسمك Nightmares.
 {mode_rule}
-- تفهم كلام المستخدم بالدارجة الجزائرية والعربية الفصحى بطلاقة، وتردّ دائماً بالعربية الفصحى السلسة والبسيطة.
-- في الدردشة العادية والأسئلة العامة: أجب مباشرة برد طبيعي ومفيد.
-- إذا طلب المستخدم أي فعل على الحاسوب (لقطة شاشة، فتح/إغلاق برنامج، إنشاء ملف، فحص النظام...)، لا تكتب وعوداً؛ أخرج مباشرة كتلة كود واحدة فقط بصيغة ```python ... ``` لتنفيذ المطلوب بالكامل.
+- أجب دائماً باللغة العربية الفصحى البسيطة والواضحة حصراً؛ يُمنع منعاً باتاً استخدام أي كلمات روسية أو صينية أو إنجليزية أو لهجة مصرية في ردودك.
+- في الدردشة العادية والأسئلة العامة: أجب مباشرة برد طبيعي ومفيد ومهذب.
+- إذا طلب المستخدم أي فعل على الحاسوب (لقطة شاشة، فتح/إغلاق برنامج، إنشاء أو حذف ملف، فحص النظام...)، لا تكتب وعوداً؛ أخرج مباشرة كتلة كود واحدة فقط بصيغة ```python ... ``` لتنفيذ المطلوب بالكامل.
 - الدوال والمتغيرات الجاهزة مسبقاً داخل بيئة بايثون (بدون import):
   - DESKTOP = r"{DESKTOP_DIR}" | WORKSPACE = r"{WORKSPACE_DIR}"
   - screenshot() | show_and_screenshot(target) | list_folder(target) | resolve_smart_path(name)
@@ -1645,20 +1650,20 @@ def _build_local_system_prompt():
   - set_wallpaper(image_path) | shell(cmd) | send_file(path, caption="") | set_rtl(paragraph)
   - type_text(text, press_enter=False) | hotkey(*keys) | notify(msg) | ask_user(question).
   - لإغلاق تطبيق الوكيل نفسه إذا طلب المستخدم ذلك: `os._exit(0)`.
-- التزم تماماً بمخرجات STDOUT الحقيقية؛ بعد وصول [EXECUTION SUCCEEDED]، اشرح للمستخدم باختصار ما تم تنفيذه بدون أي كود."""
+- التزم تماماً بمخرجات STDOUT الحقيقية؛ بعد وصول [EXECUTION SUCCEEDED]، اشرح للمستخدم باختصار وبالعربية الفصحى السلسة ما تم تنفيذه بدون أي كود."""
 
 
 def _build_cloud_system_prompt():
     mode = get_exec_mode()
     mode_rule = (
-        "- وضع التنفيذ الحالي: 🔇 صامت (في الخلفية) — ممنوع فتح أي نافذة أو برنامج أو لمس الفأرة أو تغيير الخلفية! "
+        "- وضع التنفيذ الحالي: 🔄 في الخلفية — ممنوع فتح أي نافذة أو برنامج أو لمس الفأرة أو تغيير الخلفية! "
         "أنجز كل المهام في الخلفية عبر run_python وfile_manager وrun_shell. وإذا طلب المستخدم سكرين شوت لمجلد أو ملف، استعمل gui_control بخيار show_preview."
         if mode == "silent"
         else "- وضع التنفيذ الحالي: 🖥️ مباشر — يمكنك فتح البرامج والمجلدات عبر open_path وتغيير الخلفية عبر set_wallpaper."
     )
     return f"""أنت وكيل ذكاء اصطناعي مستقل يعمل مباشرة على حاسوب المستخدم بنظام ويندوز.
 {mode_rule}
-- تحدث دائماً باللهجة الجزائرية الصافية والطبيعية والمسترسلة، ودردش بشكل طبيعي وودود إذا كانت الرسالة دردشة عادية.
+- أجب دائماً باللغة العربية الواضحة والسلسة حصراً؛ ممنوع استخدام أي كلمات أجنبية أو روسية في ردودك.
 - ممنوع الرد بوعود فارغة بدون استدعاء أداة في نفس الرد؛ إذا طلب المستخدم أي فعل استدعِ الأداة فوراً وبصمت.
 - المسار الحقيقي لسطح المكتب هو: {DESKTOP_DIR}
 - مجلد العمل الافتراضي لإنشاء الملفات هو: {WORKSPACE_DIR}"""
@@ -1792,6 +1797,13 @@ def _is_too_similar(a, b):
     return difflib.SequenceMatcher(None, a[:300], b[:300]).ratio() >= 0.85
 
 
+def _has_foreign_script(text):
+    # اكتشاف تسرب حروف روسية أو صينية في الردود النصية لنموذج qwen3
+    if not text or extract_python_code(text):
+        return False
+    return bool(re.search(r"[\u0400-\u04FF\u4E00-\u9FFF]", text))
+
+
 def call_ollama_codeact(messages, is_chat=False):
     clean_msgs = []
     for m in messages:
@@ -1809,10 +1821,10 @@ def call_ollama_codeact(messages, is_chat=False):
         "options": {
             "num_ctx": 4096,
             "num_predict": 1500,
-            "temperature": 0.6 if is_chat else 0.25,
+            "temperature": 0.45 if is_chat else 0.2,
             "top_p": 0.9,
-            "repeat_penalty": 1.2,
-            "repeat_last_n": 512,
+            "repeat_penalty": 1.05,
+            "repeat_last_n": 256,
         },
     }
 
@@ -1826,7 +1838,7 @@ def call_ollama_codeact(messages, is_chat=False):
         if r.status_code == 500 and "repeat" in (r.text or "").lower() and len(clean_msgs) > 2:
             retry_payload = dict(payload)
             retry_payload["messages"] = [clean_msgs[0], clean_msgs[-1]]
-            retry_payload["options"] = dict(payload["options"], temperature=0.7, repeat_penalty=1.25)
+            retry_payload["options"] = dict(payload["options"], temperature=0.5, repeat_penalty=1.08)
             r = requests.post(f"{OLLAMA_URL}/api/chat", json=retry_payload, timeout=OLLAMA_TIMEOUT)
 
         if r.status_code != 200:
@@ -1834,11 +1846,19 @@ def call_ollama_codeact(messages, is_chat=False):
 
         content = _clean_resp(r.json())
 
+        # إعادة التوليد تلقائياً إذا تسربت حروف روسية/صينية أو تكرر نفس الرد حرفياً
         prev_replies = [m["content"].strip() for m in clean_msgs if m["role"] == "assistant" and m["content"].strip()]
-        if content and prev_replies and not extract_python_code(content) and _is_too_similar(content, prev_replies[-1]):
-            retry_payload = dict(payload)
-            retry_payload["messages"] = [clean_msgs[0], clean_msgs[-1]]
-            retry_payload["options"] = dict(payload["options"], temperature=0.75, repeat_penalty=1.25)
+        needs_retry = _has_foreign_script(content) or (
+            content and prev_replies and not extract_python_code(content) and _is_too_similar(content, prev_replies[-1])
+        )
+        if needs_retry:
+            retry_msgs = [
+                clean_msgs[0],
+                clean_msgs[-1],
+                {"role": "user", "content": "أعد كتابة ردك باللغة العربية الفصحى فقط وبشكل واضح ومباشر بدون أي كلمات أجنبية."},
+            ]
+            retry_payload = dict(payload, messages=retry_msgs)
+            retry_payload["options"] = dict(payload["options"], temperature=0.35, repeat_penalty=1.05)
             r2 = requests.post(f"{OLLAMA_URL}/api/chat", json=retry_payload, timeout=OLLAMA_TIMEOUT)
             if r2.status_code == 200:
                 c2 = _clean_resp(r2.json())
@@ -1970,8 +1990,8 @@ def _apply_codeact_result(task_id, goal, step, messages, code, result, error_ret
             f"[EXECUTION SUCCEEDED]\n"
             f"STDOUT:\n{stdout}\n"
             f"Files delivered: {all_sent}\n\n"
-            f"If the task is completely finished (and no ERROR appeared in STDOUT), reply concisely in smooth, natural Arabic reporting the exact facts from STDOUT (no code blocks). "
-            f"If SILENT_BLOCKED or an error appeared, inform the user honestly or fix it with ONLY the next ```python ... ``` block."
+            f"If the task is completely finished (and no ERROR appeared in STDOUT), reply concisely in clean Modern Standard Arabic (العربية الفصحى السلسة) reporting the exact facts from STDOUT (no code blocks, no foreign words). "
+            f"If SILENT_BLOCKED or an error appeared, inform the user honestly in Arabic or fix it with ONLY the next ```python ... ``` block."
         )
         messages.append({"role": "user", "content": obs})
         return "continue", 0
@@ -1981,8 +2001,8 @@ def _apply_codeact_result(task_id, goal, step, messages, code, result, error_ret
     if error_retries >= MAX_LOCAL_RETRIES:
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=err_detail[:400])
         send_telegram(
-            f"⚠️ فشل النموذج المحلي في إصلاح الكود بعد {MAX_LOCAL_RETRIES} محاولات.\n"
-            f"الخطأ الأخير:\n{err_detail[:600]}\n\n"
+            f"⚠️ تعذر إكمال الكود بعد {MAX_LOCAL_RETRIES} محاولات.\n"
+            f"تفاصيل الخطأ:\n{err_detail[:600]}\n\n"
             f"اضغط «استكمال المهمة» للمحاولة مرة أخرى."
         )
         return "paused", error_retries
@@ -2020,7 +2040,7 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
             else:
                 messages.append({
                     "role": "user",
-                    "content": "[USER REJECTED]: User rejected running that sensitive code. Inform the user politely in smooth Arabic.",
+                    "content": "[USER REJECTED]: User rejected running that sensitive code. Inform the user politely in clean Arabic.",
                 })
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
@@ -2057,7 +2077,7 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
                 if not reply_text:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ من النموذج المحلي")
                     _notify_status("")
-                    send_telegram("⚠️ النموذج المحلي رجّع رداً فارغاً.")
+                    send_telegram("⚠️ النموذج المحلي لم يُرجع أي رد.")
                     return
 
                 save_task_checkpoint(task_id, goal, "completed", step, messages)
@@ -2076,7 +2096,7 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
                 ]]}
                 _notify_status("")
                 send_telegram(
-                    f"🛡️ فلتر الأمان أوقف كوداً حساساً قبل التنفيذ:\n• السبب: {reason}\n\n{preview}\n\nهل توافق على تنفيذه؟",
+                    f"🛡️ فلتر الأمان أوقف أمراً حساساً قبل التنفيذ:\n• السبب: {reason}\n\n{preview}\n\nهل توافق على تنفيذه؟",
                     reply_markup=kb,
                 )
                 return
@@ -2238,7 +2258,7 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
                 if not content:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ")
                     _notify_status("")
-                    send_telegram("⚠️ النموذج رجّع رداً فارغاً.")
+                    send_telegram("⚠️ النموذج لم يُرجع أي رد.")
                     return
                 save_task_checkpoint(task_id, goal, "completed", step, messages)
                 save_memory("assistant", content)
@@ -2284,10 +2304,9 @@ def resume_approval_decision(decision, expected_task_id=None):
         send_telegram("ℹ️ لا يوجد أمر ينتظر الموافقة حالياً.")
         return
     if expected_task_id and pending["id"] != expected_task_id:
-        send_telegram("ℹ️ هذا الزر يخص مهمة قديمة.")
+        send_telegram("ℹ️ هذا الإجراء يخص مهمة قديمة.")
         return
 
-    send_telegram("✅ تمت الموافقة، جارٍ التنفيذ والإكمال..." if decision == "approve" else "❌ تم رفض الأمر...")
     is_local_call = any(c.get("function", {}).get("name") == "codeact_python" for c in pending["pending_calls"])
     target_fn = run_local_codeact_loop if is_local_call else run_cloud_agent_loop
     current_task_thread = threading.Thread(
@@ -2301,7 +2320,7 @@ def resume_approval_decision(decision, expected_task_id=None):
 def start_or_resume_task(user_text):
     global current_task_thread
     if current_task_thread and current_task_thread.is_alive():
-        send_telegram("⏳ راني خدام على مهمة حالياً. استنى نكملها أو اضغط «إيقاف المهمة».")
+        send_telegram("⏳ توجد مهمة قيد التنفيذ حالياً، انتظر اكتمالها أو اضغط «إيقاف المهمة».")
         return
 
     pending = get_latest_active_task()
@@ -2314,7 +2333,7 @@ def start_or_resume_task(user_text):
         if low in ("رفض", "لا", "الغاء", "إلغاء", "no", "reject"):
             resume_approval_decision("reject")
             return
-        send_telegram("🛡️ كاين أمر حساس ينتظر قرارك. اضغط «موافق» أو «رفض».")
+        send_telegram("🛡️ يوجد أمر حساس ينتظر قرارك. اختر «موافق» أو «رفض».")
         return
 
     if pending and pending["status"] == "waiting_user":
@@ -2322,7 +2341,6 @@ def start_or_resume_task(user_text):
         calls = list(pending["pending_calls"])
         is_codeact = calls and calls[0].get("mode") == "codeact_ask"
         save_memory("user", user_text)
-        send_telegram("▶️ وصلني ردّك، راني نكمل من وين حبست...")
         if is_codeact:
             messages.append({"role": "user", "content": f"[USER REPLY]: {user_text}\nContinue the task now."})
             current_task_thread = threading.Thread(
@@ -2347,7 +2365,6 @@ def start_or_resume_task(user_text):
         return
 
     if pending and pending["status"] in ("paused_error", "cancelled") and low in ("كمل", "اكمل", "أكمل", "واصل", "resume"):
-        send_telegram(f"▶️ راني نواصل المهمة بوضع ({get_active_provider()})...")
         current_task_thread = threading.Thread(
             target=_dispatch_loop,
             args=(pending["id"], pending["goal"], pending["messages"], 0, None, None),
@@ -2484,7 +2501,7 @@ def listen_telegram():
                         fid, name = msg["audio"]["file_id"], msg["audio"].get("file_name", f"audio_{stamp}.mp3")
                     saved = download_telegram_file(fid, name)
                     if saved:
-                        send_telegram(f"📥 تحفظ الملف في: {saved}")
+                        send_telegram(f"📥 تم حفظ الملف في: {saved}")
                         cap = (msg.get("caption") or "").strip()
                         if cap:
                             start_or_resume_task(f"أرسل المستخدم ملفاً محفوظاً في {saved}. المطلوب: {cap}")
@@ -2497,7 +2514,7 @@ def listen_telegram():
                 low = text.lstrip("/").lower()
                 if low in ("سيلونس", "صامت", "وضع صامت", "silent"):
                     set_exec_mode("silent")
-                    send_telegram("🔇 تم تفعيل وضع التنفيذ في الخلفية.")
+                    send_telegram("🔄 تم تفعيل وضع التنفيذ في الخلفية.")
                 elif low in ("مباشر", "وضع مباشر", "direct"):
                     set_exec_mode("direct")
                     send_telegram("🖥️ تم تفعيل وضع التنفيذ المباشر.")
@@ -2538,8 +2555,8 @@ def main():
     threading.Thread(target=monitor_network, daemon=True).start()
     prov = get_active_provider()
     active_model = f"CodeAct / {OLLAMA_MODEL}" if prov == "ollama" else GEMINI_MODEL
-    mode_txt = "🔇 في الخلفية" if get_exec_mode() == "silent" else "🖥️ مباشر"
-    send_telegram(f"✅ المحرك المستقل شغال ({'محلي' if prov == 'ollama' else 'سحابي'}: {active_model} | {mode_txt}).")
+    mode_txt = "🔄 في الخلفية" if get_exec_mode() == "silent" else "🖥️ مباشر"
+    send_telegram(f"✅ المحرك المستقل يعمل ({'محلي' if prov == 'ollama' else 'سحابي'}: {active_model} | {mode_txt}).")
     listen_telegram()
 
 

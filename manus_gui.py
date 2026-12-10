@@ -24,7 +24,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 # إعدادات التحديثات والإشعارات عن بُعد
-CURRENT_VERSION = "1.2"
+CURRENT_VERSION = "1.3"
 UPDATE_JSON_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/update.json"
 DEFAULT_AGENT_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py"
 DEFAULT_GUI_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
@@ -93,7 +93,7 @@ class NightmaresApp(ctk.CTk):
 
         # ربط مخرجات المحرك (النصوص والصور) بواجهة التطبيق + تيليغرام
         self._orig_send_telegram = agent.send_telegram
-        agent.send_telegram = self._bridged_send_telegram
+       agent.on_screenshot_ready = lambda path, cap="": self.after(0, lambda p=path, c=cap: self.append_screenshot(p, c))
 
         for photo_fn in ("send_photo", "send_telegram_photo"):
             if hasattr(agent, photo_fn):

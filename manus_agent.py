@@ -50,7 +50,7 @@ except ImportError:
     GUI_AVAILABLE = False
 
 # ===================== الإعدادات الأساسية =====================
-BOT_TOKEN = "
+BOT_TOKEN = ""
 CHAT_ID = ""
 
 # الوضع الافتراضي للعقل: "gemini" (السحابي) أو "ollama" (المحلي) — التبديل يدوي فقط

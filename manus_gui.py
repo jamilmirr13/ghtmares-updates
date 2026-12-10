@@ -147,7 +147,12 @@ def _check_ollama_async():
 def _check_updates_async():
     def _worker():
         try:
-            r = requests.get(UPDATE_JSON_URL, params={"t": int(time.time())}, timeout=8)
+            r = requests.get(
+                UPDATE_JSON_URL,
+                params={"t": int(time.time())},
+                headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+                timeout=8,
+            )
             if r.status_code == 200:
                 STATE.latest_update = r.json()
         except Exception:
@@ -160,7 +165,11 @@ def _download_raw_file(url):
     if not clean_url.startswith(("http://", "https://")):
         raise ValueError(f"رابط غير صالح: {clean_url}")
     sep = "&" if "?" in clean_url else "?"
-    resp = requests.get(f"{clean_url}{sep}t={int(time.time())}", timeout=30)
+    resp = requests.get(
+        f"{clean_url}{sep}t={int(time.time())}",
+        headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+        timeout=30,
+    )
     resp.raise_for_status()
     txt = resp.text
     if not txt or len(txt.strip()) < 200:
@@ -192,7 +201,6 @@ def _install_update_and_restart():
     os.replace(tmp_agent, agent_target)
     os.replace(tmp_gui, gui_target)
 
-    # إطلاق عملية إعادة التشغيل بعد مهلة قصيرة ثم إغلاق العملية الحالية
     def _launch_new_instance():
         time.sleep(1.0)
         try:
@@ -816,7 +824,6 @@ async function applyUpdate() {
       btn.textContent = "⬇️ تحميل وتثبيت التحديث الآن";
     }
   } catch (e) {
-    // إذا أُعيد تشغيل الخادم أثناء الاستجابة نعتبر التحديث قد بدأ
     setTimeout(() => {
       window.open("", "_self");
       window.close();

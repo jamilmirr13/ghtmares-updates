@@ -1,6 +1,7 @@
 {
-  "version": "1.0",
-  "title": "أهلاً بك في Nightmares Agent 🚀",
-  "message": "أنت تستخدم أحدث إصدار حالياً.",
-  "agent_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py"
+  "version": "1.1",
+  "title": "تحديث الواجهة العصرية",
+  "message": "تم تحديث التصميم إلى الواجهة الفاتحة العصرية وإصلاح اتجاه النصوص العربية.",
+  "agent_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py",
+  "gui_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
 }

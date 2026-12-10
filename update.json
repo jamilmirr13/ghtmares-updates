@@ -1,7 +1,7 @@
 {
-  "version": "3.0",
-  "title": "الواجهة الاحترافية الجديدة ومحرك Office الأصلي",
-  "message": "ترقية جذرية إلى واجهة سطح مكتب عربية RTL أصلية ومحرك إنشاء ملفات Word وExcel صالحة 100%.",
+  "version": "3.1",
+  "title": "إصلاح محرك التنفيذ المحلي والإصلاح الذاتي",
+  "message": "منع خطأ تكرار الرموز في Ollama وتفعيل محاولات الإصلاح الذاتي لملفات Word وExcel.",
   "agent_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py",
   "gui_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
 }

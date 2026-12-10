@@ -1,7 +1,7 @@
 {
-  "version": "1.4",
-  "title": "إصلاح تحديد النص والنسخ وإنشاء المستندات",
-  "message": "إصلاح قفز الكتابة عند التحديد، تفعيل النسخ بـ Ctrl+C والزر الأيمن، وإضافة مؤشر التنفيذ الحي وإنشاء الملفات مباشرة على سطح المكتب.",
+  "version": "1.5",
+  "title": "تحسين الشريط العلوي وثبات النص وجودة العربية",
+  "message": "تثبيت الكتابة عند التظليل والنسخ، عرض بطاقة النموذج ووضعية التنفيذ في الأعلى، وإصلاح اللغة العربية.",
   "agent_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py",
   "gui_url": "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
 }

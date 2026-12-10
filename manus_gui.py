@@ -1,18 +1,16 @@
 import os
 import sys
+import json
+import time
+import uuid
+import shutil
 import threading
 import subprocess
-import tkinter as tk
+import webbrowser
 from datetime import datetime
+from urllib.parse import urlparse, parse_qs
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
-import customtkinter as ctk
-from tkinter import messagebox
-
-try:
-    from PIL import Image
-    PIL_OK = True
-except Exception:
-    PIL_OK = False
 
 # تحديد مجلد التطبيق الحقيقي
 if getattr(sys, "frozen", False):
@@ -23,901 +21,924 @@ else:
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-# إعدادات التحديثات السحابية عن بُعد
-CURRENT_VERSION = "2.0"
+CURRENT_VERSION = "3.0"
 UPDATE_JSON_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/update.json"
 DEFAULT_AGENT_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_agent.py"
 DEFAULT_GUI_URL = "https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py"
 
 import manus_agent as agent
 
-ctk.set_appearance_mode("light")
-ctk.set_default_color_theme("blue")
 
-
-def has_arabic(text: str) -> bool:
-    return any("\u0600" <= ch <= "\u06FF" or "\u0750" <= ch <= "\u077F" or "\u08A0" <= ch <= "\u08FF" for ch in str(text))
-
-
-def format_rtl_display(text: str) -> str:
-    """تنسيق عرض عربي مستقر داخل البطاقات الثابتة بدون تكسّر أو قفز للنقاط وعلامات الترقيم."""
-    out_lines = []
-    for line in str(text).split("\n"):
-        if line.strip() and has_arabic(line):
-            out_lines.append(f"\u200F{line}\u200F")
-        else:
-            out_lines.append(line)
-    return "\n".join(out_lines)
-
-
-class NightmaresApp(ctk.CTk):
+class AppState:
     def __init__(self):
-        super().__init__()
-        self.title(f"Nightmares Agent v{CURRENT_VERSION} — الوكيل الذكي المستقل")
-        self.geometry("1180x730")
-        self.minsize(960, 620)
-        self.configure(fg_color="#F1F5F9")
-
-        self.telegram_thread = None
+        self.lock = threading.Lock()
+        self.messages = []
+        self.msg_seq = 0
+        self.images = {}
+        self.working_status = ""
+        self.ollama_status = "● جارٍ الفحص..."
+        self.ollama_color = "#64748b"
         self.telegram_running = False
+        self.telegram_thread = None
         self.pending_approval_task_id = None
-        self.latest_update = None
         self.is_task_paused = False
-        self._msg_labels = []
-        self._chat_ctk_images = []
+        self.latest_update = None
+        self.client_connected = False
+        self.last_ping = time.time()
+        self.updating = False
+        self.browser_proc = None
 
-        # تهيئة مجلدات وقاعدة بيانات المحرك
-        os.makedirs(agent.WORKSPACE_DIR, exist_ok=True)
-        os.makedirs(agent.INBOX_DIR, exist_ok=True)
-        os.makedirs(agent.QUARANTINE_DIR, exist_ok=True)
-        agent.init_db()
-        agent.mark_all_running_paused()
-        self._load_saved_credentials()
+    def add_message(self, sender, text, msg_type="chat", image_path=None, net_alert_id=None):
+        with self.lock:
+            self.msg_seq += 1
+            img_id = None
+            if image_path and os.path.isfile(image_path):
+                img_id = uuid.uuid4().hex[:10]
+                self.images[img_id] = os.path.abspath(image_path)
+            self.messages.append({
+                "id": self.msg_seq,
+                "sender": sender,
+                "text": str(text or ""),
+                "time": datetime.now().strftime("%H:%M"),
+                "type": msg_type,
+                "img_id": img_id,
+                "net_alert_id": net_alert_id,
+                "net_resolved": False,
+            })
 
-        if agent.get_active_provider() == "gemini" and not agent._get_valid_gemini_keys():
-            agent.set_active_provider("ollama")
+    def mark_alert_resolved(self, alert_id):
+        with self.lock:
+            for m in self.messages:
+                if str(m.get("net_alert_id")) == str(alert_id):
+                    m["net_resolved"] = True
 
-        # ربط مخرجات المحرك بواجهة التطبيق
-        self._orig_send_telegram = agent.send_telegram
-        agent.send_telegram = self._bridged_send_telegram
-        agent.on_screenshot_ready = lambda path, cap="": self.after(0, lambda p=path, c=cap: self.append_screenshot(p, c))
-        agent.on_status_change = lambda msg="": self.after(0, lambda m=msg: self._set_working_status(m))
+    def snapshot(self, since_id=0):
+        prov = agent.get_active_provider()
+        mode = agent.get_exec_mode()
+        with self.lock:
+            new_msgs = [m for m in self.messages if m["id"] > since_id]
+            resolved_alerts = [m["net_alert_id"] for m in self.messages if m.get("net_alert_id") and m.get("net_resolved")]
+            has_update = bool(
+                self.latest_update
+                and self.latest_update.get("version")
+                and self.latest_update.get("version") != CURRENT_VERSION
+            )
+            return {
+                "version": CURRENT_VERSION,
+                "provider": prov,
+                "model_name": agent.OLLAMA_MODEL if prov == "ollama" else agent.GEMINI_MODEL,
+                "exec_mode": mode,
+                "working_status": self.working_status,
+                "ollama_status": self.ollama_status,
+                "ollama_color": self.ollama_color,
+                "telegram_running": self.telegram_running,
+                "pending_approval": self.pending_approval_task_id,
+                "is_task_paused": self.is_task_paused,
+                "whitelist_count": len(agent.whitelist),
+                "quarantine_count": len(agent.get_quarantine_files()),
+                "has_update": has_update,
+                "update_info": self.latest_update,
+                "messages": new_msgs,
+                "resolved_alerts": resolved_alerts,
+            }
 
-        threading.Thread(target=agent.monitor_network, daemon=True).start()
 
-        self._build_ui()
-        self._refresh_status_labels()
-        self._check_ollama_async()
-        self._check_for_updates_async()
+STATE = AppState()
 
-        self.append_chat(
-            "النظام",
-            f"أهلاً بك في Nightmares Agent (الإصدار {CURRENT_VERSION}).\n"
-            "• جاهز لتنفيذ جميع الأوامر على جهازك مباشرة (إنشاء الملفات، تشغيل وإغلاق البرامج، لقطات الشاشة، وأوامر النظام).\n"
-            "• لربط البوت بتيليغرام أو إضافة مفتاح Gemini السحابي، اضغط على زر «ربط تيليغرام / API».",
-        )
 
-    # ===================== تحميل بيانات الربط =====================
-    def _load_saved_credentials(self):
-        saved_chat = agent.get_setting("custom_chat_id", "")
-        saved_token = agent.get_setting("custom_bot_token", "")
-        saved_gemini = agent.get_setting("custom_gemini_key", "")
-        if saved_chat:
-            agent.CHAT_ID = saved_chat
-        if saved_token:
-            agent.BOT_TOKEN = saved_token
-        if saved_gemini:
-            agent.GEMINI_API_KEYS = [saved_gemini]
+def _load_saved_credentials():
+    saved_chat = agent.get_setting("custom_chat_id", "")
+    saved_token = agent.get_setting("custom_bot_token", "")
+    saved_gemini = agent.get_setting("custom_gemini_key", "")
+    if saved_chat:
+        agent.CHAT_ID = saved_chat
+    if saved_token:
+        agent.BOT_TOKEN = saved_token
+    if saved_gemini:
+        agent.GEMINI_API_KEYS = [saved_gemini]
 
-    def _is_telegram_ready(self) -> bool:
-        return bool(
-            self.telegram_running
-            and agent.BOT_TOKEN
-            and "ضع_توكن" not in agent.BOT_TOKEN
-            and agent.CHAT_ID
-            and "ضع_رقم" not in str(agent.CHAT_ID)
-        )
 
-    # ===================== جسر الرسائل =====================
-    def _bridged_send_telegram(self, text, reply_markup=None):
-        self.after(0, lambda t=str(text), rm=reply_markup: self._handle_agent_message(t, rm))
-        if self._is_telegram_ready():
-            try:
-                return self._orig_send_telegram(text, reply_markup=reply_markup)
-            except Exception:
-                return False
-        return True
+def _is_telegram_ready():
+    return bool(
+        STATE.telegram_running
+        and agent.BOT_TOKEN
+        and "ضع_توكن" not in agent.BOT_TOKEN
+        and agent.CHAT_ID
+        and "ضع_رقم" not in str(agent.CHAT_ID)
+    )
 
-    def _handle_agent_message(self, text, reply_markup):
-        self._set_working_status("")
+
+def _check_ollama_async():
+    def _worker():
+        try:
+            r = requests.get(f"{agent.OLLAMA_URL}/api/tags", timeout=3)
+            if r.status_code == 200:
+                STATE.ollama_status = "● المحرك جاهز"
+                STATE.ollama_color = "#059669"
+            else:
+                STATE.ollama_status = "● المحرك غير متصل"
+                STATE.ollama_color = "#d97706"
+        except Exception:
+            STATE.ollama_status = "● المحرك متوقف"
+            STATE.ollama_color = "#dc2626"
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _check_updates_async():
+    def _worker():
+        try:
+            r = requests.get(UPDATE_JSON_URL, timeout=6)
+            if r.status_code == 200:
+                STATE.latest_update = r.json()
+        except Exception:
+            pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _setup_agent_bridge():
+    os.makedirs(agent.WORKSPACE_DIR, exist_ok=True)
+    os.makedirs(agent.INBOX_DIR, exist_ok=True)
+    os.makedirs(agent.QUARANTINE_DIR, exist_ok=True)
+    agent.init_db()
+    agent.mark_all_running_paused()
+    _load_saved_credentials()
+
+    if agent.get_active_provider() == "gemini" and not agent._get_valid_gemini_keys():
+        agent.set_active_provider("ollama")
+
+    orig_send = agent.send_telegram
+
+    def bridged_send(text, reply_markup=None):
+        STATE.working_status = ""
         net_alert_id = None
         if reply_markup and "inline_keyboard" in reply_markup:
             for row in reply_markup["inline_keyboard"]:
                 for btn in row:
                     cb = btn.get("callback_data", "")
                     if cb.startswith("approve:"):
-                        self.pending_approval_task_id = cb.split(":", 1)[1]
-                        self._show_approval_bar(True)
+                        STATE.pending_approval_task_id = cb.split(":", 1)[1]
                     elif cb.startswith("kill:"):
                         net_alert_id = cb.split(":", 1)[1]
-
-        self.append_chat("Nightmares", text, net_alert_id=net_alert_id)
-        self._refresh_status_labels()
-
-    # ===================== بناء الواجهة العصرية =====================
-    def _build_ui(self):
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_columnconfigure(1, weight=0)
-        self.grid_rowconfigure(0, weight=1)
-
-        # ---- القسم الأيسر: منطقة المحادثة ----
-        chat_frame = ctk.CTkFrame(
-            self, fg_color="#FFFFFF", corner_radius=16, border_width=1, border_color="#E2E8F0"
-        )
-        chat_frame.grid(row=0, column=0, sticky="nsew", padx=(14, 7), pady=14)
-        chat_frame.grid_rowconfigure(1, weight=1)
-        chat_frame.grid_columnconfigure(0, weight=1)
-
-        # الشريط العلوي النظيف (اسم النموذج + وضعية التنفيذ فقط)
-        top_bar = ctk.CTkFrame(
-            chat_frame, fg_color="#F8FAFC", height=54, corner_radius=12, border_width=1, border_color="#E2E8F0"
-        )
-        top_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
-
-        self.model_pill = ctk.CTkFrame(
-            top_bar, fg_color="#EFF6FF", corner_radius=8, border_width=1, border_color="#BFDBFE"
-        )
-        self.model_pill.pack(side="right", padx=(6, 12), pady=10)
-        self.model_lbl = ctk.CTkLabel(
-            self.model_pill,
-            text=format_rtl_display("🧠 محلي • qwen3:8b"),
-            text_color="#1D4ED8",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-        self.model_lbl.pack(padx=12, pady=4)
-
-        self.mode_pill = ctk.CTkFrame(
-            top_bar, fg_color="#ECFDF5", corner_radius=8, border_width=1, border_color="#A7F3D0"
-        )
-        self.mode_pill.pack(side="right", padx=4, pady=10)
-        self.mode_lbl = ctk.CTkLabel(
-            self.mode_pill,
-            text=format_rtl_display("🖥️ مباشر"),
-            text_color="#047857",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-        self.mode_lbl.pack(padx=12, pady=4)
-
-        self.work_lbl = ctk.CTkLabel(
-            top_bar,
-            text="",
-            text_color="#2563EB",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-        self.work_lbl.pack(side="right", padx=10, pady=10)
-
-        self.notif_btn = ctk.CTkButton(
-            top_bar,
-            text="🔔 الإشعارات",
-            width=115,
-            height=32,
-            corner_radius=8,
-            fg_color="#FFFFFF",
-            hover_color="#E2E8F0",
-            text_color="#1E293B",
-            border_width=1,
-            border_color="#CBD5E1",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=self.open_notifications_dialog,
-        )
-        self.notif_btn.pack(side="left", padx=(12, 6), pady=10)
-
-        self.ollama_lbl = ctk.CTkLabel(
-            top_bar,
-            text="● جارٍ الفحص...",
-            text_color="#64748B",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-        self.ollama_lbl.pack(side="left", padx=8, pady=10)
-
-        # سجل المحادثة بنظام البطاقات الثابتة (لا يتحرك النص ولا يتكسر أبداً)
-        self.chat_scroll = ctk.CTkScrollableFrame(
-            chat_frame,
-            fg_color="#F8FAFC",
-            corner_radius=12,
-            border_width=1,
-            border_color="#E2E8F0",
-        )
-        self.chat_scroll.grid(row=1, column=0, sticky="nsew", padx=12, pady=4)
-        self.chat_scroll.grid_columnconfigure(0, weight=1)
-        self.chat_scroll.bind("<Configure>", self._on_chat_resize)
-
-        # شريط موافقة فلتر الأمان
-        self.approval_bar = ctk.CTkFrame(
-            chat_frame, fg_color="#FFFBEB", corner_radius=10, border_width=1, border_color="#F59E0B"
-        )
-        ctk.CTkLabel(
-            self.approval_bar,
-            text=format_rtl_display("🛡️ فلتر الأمان ينتظر قرارك لتنفيذ الأمر الحساس:"),
-            text_color="#92400E",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-        ).pack(side="right", padx=12, pady=8)
-        ctk.CTkButton(
-            self.approval_bar,
-            text="✅ موافق (نفّذ)",
-            fg_color="#10B981",
-            hover_color="#059669",
-            text_color="#FFFFFF",
-            width=125,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda: self._decide_approval("approve"),
-        ).pack(side="left", padx=6, pady=6)
-        ctk.CTkButton(
-            self.approval_bar,
-            text="❌ رفض (إلغاء)",
-            fg_color="#EF4444",
-            hover_color="#DC2626",
-            text_color="#FFFFFF",
-            width=125,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda: self._decide_approval("reject"),
-        ).pack(side="left", padx=6, pady=6)
-
-        # شريط الإدخال السفلي
-        input_frame = ctk.CTkFrame(chat_frame, fg_color="transparent")
-        input_frame.grid(row=3, column=0, sticky="ew", padx=12, pady=(8, 12))
-        input_frame.grid_columnconfigure(1, weight=1)
-
-        self.send_btn = ctk.CTkButton(
-            input_frame,
-            text="إرسال ◀",
-            width=110,
-            height=44,
-            corner_radius=12,
-            fg_color="#2563EB",
-            hover_color="#1D4ED8",
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-            command=self.on_send,
-        )
-        self.send_btn.grid(row=0, column=0, padx=(0, 8))
-
-        self.entry = ctk.CTkEntry(
-            input_frame,
-            placeholder_text="اكتب أمرك أو رسالتك هنا...",
-            height=44,
-            corner_radius=12,
-            fg_color="#F8FAFC",
-            text_color="#0F172A",
-            placeholder_text_color="#94A3B8",
-            border_width=1,
-            border_color="#CBD5E1",
-            justify="right",
-            font=ctk.CTkFont(family="Segoe UI", size=14),
-        )
-        self.entry.grid(row=0, column=1, sticky="ew")
-        self.entry.bind("<Return>", lambda e: self.on_send())
-        self._bind_arabic_shortcuts(self.entry)
-
-        # قائمة الزر الأيمن لخانة الكتابة
-        self.entry_menu = tk.Menu(self, tearoff=0, font=("Segoe UI", 10))
-        self.entry_menu.add_command(label="📋 لصق", command=lambda: self._entry_paste(self.entry))
-        self.entry_menu.add_command(label="📄 نسخ", command=lambda: self._entry_copy(self.entry))
-        self.entry_menu.add_command(label="🧹 مسح", command=lambda: self.entry.delete(0, "end"))
-        self.entry._entry.bind("<Button-3>", lambda e: self.entry_menu.tk_popup(e.x_root, e.y_root))
-
-        # ---- القسم الأيمن: لوحة التحكم والإعدادات ----
-        sidebar = ctk.CTkFrame(
-            self,
-            width=295,
-            fg_color="#FFFFFF",
-            corner_radius=16,
-            border_width=1,
-            border_color="#E2E8F0",
-        )
-        sidebar.grid(row=0, column=1, sticky="nsew", padx=(7, 14), pady=14)
-        sidebar.grid_propagate(False)
-
-        header_box = ctk.CTkFrame(sidebar, fg_color="#F8FAFC", corner_radius=10, border_width=1, border_color="#E2E8F0")
-        header_box.pack(fill="x", padx=12, pady=(12, 10))
-        ctk.CTkLabel(
-            header_box,
-            text="لوحة التحكم والإعدادات",
-            text_color="#0F172A",
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
-        ).pack(pady=8)
-
-        ctk.CTkButton(
-            sidebar,
-            text="🔗 ربط تيليغرام / API",
-            fg_color="#2563EB",
-            hover_color="#1D4ED8",
-            text_color="#FFFFFF",
-            height=40,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            command=self.open_link_dialog,
-        ).pack(fill="x", padx=12, pady=(2, 6))
-
-        self.tg_toggle_btn = ctk.CTkButton(
-            sidebar,
-            text="▶️ تشغيل بوت تيليغرام",
-            fg_color="#10B981",
-            hover_color="#059669",
-            text_color="#FFFFFF",
-            height=38,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            command=self.toggle_telegram_bot,
-        )
-        self.tg_toggle_btn.pack(fill="x", padx=12, pady=(0, 14))
-
-        ctk.CTkLabel(
-            sidebar,
-            text=format_rtl_display("العقل النشط:"),
-            text_color="#64748B",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        ).pack(anchor="e", padx=14)
-        prov_row = ctk.CTkFrame(sidebar, fg_color="transparent")
-        prov_row.pack(fill="x", padx=10, pady=(4, 10))
-        self.btn_prov_ollama = ctk.CTkButton(
-            prov_row,
-            text="🧠 محلي",
-            width=130,
-            height=36,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda: self._switch_provider("ollama"),
-        )
-        self.btn_prov_ollama.pack(side="right", padx=2)
-        self.btn_prov_gemini = ctk.CTkButton(
-            prov_row,
-            text="⚡ سحابي",
-            width=130,
-            height=36,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda: self._switch_provider("gemini"),
-        )
-        self.btn_prov_gemini.pack(side="left", padx=2)
-
-        ctk.CTkLabel(
-            sidebar,
-            text=format_rtl_display("وضع التنفيذ:"),
-            text_color="#64748B",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        ).pack(anchor="e", padx=14)
-        mode_row = ctk.CTkFrame(sidebar, fg_color="transparent")
-        mode_row.pack(fill="x", padx=10, pady=(4, 12))
-        self.btn_mode_direct = ctk.CTkButton(
-            mode_row,
-            text="🖥️ مباشر",
-            width=130,
-            height=36,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda: self._switch_exec_mode("direct"),
-        )
-        self.btn_mode_direct.pack(side="right", padx=2)
-        self.btn_mode_silent = ctk.CTkButton(
-            mode_row,
-            text="🔄 في الخلفية",
-            width=130,
-            height=36,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda: self._switch_exec_mode("silent"),
-        )
-        self.btn_mode_silent.pack(side="left", padx=2)
-
-        ctk.CTkLabel(
-            sidebar,
-            text=format_rtl_display("الأمان والحماية:"),
-            text_color="#64748B",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        ).pack(anchor="e", padx=14, pady=(2, 4))
-
-        sec_btn_style = dict(
-            fg_color="#F8FAFC",
-            hover_color="#E2E8F0",
-            text_color="#1E293B",
-            border_width=1,
-            border_color="#E2E8F0",
-            height=36,
-            corner_radius=8,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-
-        self.btn_whitelist = ctk.CTkButton(sidebar, text="✅ القائمة البيضاء", command=self.show_whitelist, **sec_btn_style)
-        self.btn_whitelist.pack(fill="x", padx=12, pady=3)
-        self.btn_quarantine = ctk.CTkButton(sidebar, text="🔒 الحجر", command=self.show_quarantine, **sec_btn_style)
-        self.btn_quarantine.pack(fill="x", padx=12, pady=3)
-
-        self.task_toggle_btn = ctk.CTkButton(
-            sidebar,
-            text="⏹️ إيقاف المهمة",
-            fg_color="#DC2626",
-            hover_color="#B91C1C",
-            text_color="#FFFFFF",
-            height=42,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            command=self.toggle_task_state,
-        )
-        self.task_toggle_btn.pack(side="bottom", fill="x", padx=12, pady=14)
-
-    # ===================== دعم النسخ واللصق حتى مع لوحة المفاتيح العربية =====================
-    def _bind_arabic_shortcuts(self, ctk_entry):
-        inner = ctk_entry._entry
-
-        def _on_ctrl(event):
-            if event.keycode == 86:  # Ctrl+V
-                self._entry_paste(ctk_entry)
-                return "break"
-            if event.keycode == 67:  # Ctrl+C
-                self._entry_copy(ctk_entry)
-                return "break"
-            if event.keycode == 65:  # Ctrl+A
-                inner.select_range(0, "end")
-                return "break"
-            return None
-
-        inner.bind("<Control-KeyPress>", _on_ctrl)
-
-    def _entry_paste(self, ctk_entry):
-        try:
-            clip = self.clipboard_get()
-            ctk_entry.insert("insert", clip)
-        except Exception:
-            pass
-
-    def _entry_copy(self, ctk_entry):
-        try:
-            inner = ctk_entry._entry
-            if inner.selection_present():
-                self.clipboard_clear()
-                self.clipboard_append(inner.selection_get())
-        except Exception:
-            pass
-
-    def _copy_text_with_feedback(self, raw_text, btn):
-        self.clipboard_clear()
-        self.clipboard_append(raw_text)
-        btn.configure(text="✓ تم النسخ", text_color="#059669")
-        self.after(1400, lambda: btn.configure(text="📋 نسخ", text_color="#64748B") if btn.winfo_exists() else None)
-
-    def _on_chat_resize(self, event=None):
-        width = max(360, self.chat_scroll.winfo_width() - 95)
-        for lbl in self._msg_labels:
-            if lbl.winfo_exists():
-                lbl.configure(wraplength=width)
-
-    def _scroll_to_bottom(self):
-        self.update_idletasks()
-        try:
-            self.chat_scroll._parent_canvas.yview_moveto(1.0)
-        except Exception:
-            pass
-
-    def _set_working_status(self, msg: str):
-        self.work_lbl.configure(text=format_rtl_display(msg) if msg else "")
-
-    # ===================== بطاقات المحادثة الثابتة =====================
-    def append_chat(self, sender, message, net_alert_id=None):
-        raw_text = str(message).strip()
-        if not raw_text:
-            return
-
-        if sender == "أنت":
-            card_bg, card_border = "#EFF6FF", "#BFDBFE"
-            hdr_color, hdr_text = "#1D4ED8", "👤 أنت"
-            pad_x = (70, 8)
-        elif sender == "Nightmares":
-            card_bg, card_border = "#FFFFFF", "#E2E8F0"
-            hdr_color, hdr_text = "#059669", "🤖 Nightmares"
-            pad_x = (8, 8)
-        else:
-            card_bg, card_border = "#F1F5F9", "#CBD5E1"
-            hdr_color, hdr_text = "#475569", f"ℹ️ {sender}"
-            pad_x = (8, 8)
-
-        card = ctk.CTkFrame(
-            self.chat_scroll, fg_color=card_bg, corner_radius=12, border_width=1, border_color=card_border
-        )
-        card.pack(fill="x", padx=pad_x, pady=5)
-
-        # شريط رأس البطاقة (المرسل + الوقت + زر النسخ المباشر)
-        header = ctk.CTkFrame(card, fg_color="transparent")
-        header.pack(fill="x", padx=12, pady=(8, 2))
-
-        ctk.CTkLabel(
-            header,
-            text=hdr_text,
-            text_color=hdr_color,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        ).pack(side="right")
-
-        ctk.CTkLabel(
-            header,
-            text=datetime.now().strftime("%H:%M"),
-            text_color="#94A3B8",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-        ).pack(side="right", padx=8)
-
-        copy_btn = ctk.CTkButton(
-            header,
-            text="📋 نسخ",
-            width=66,
-            height=24,
-            corner_radius=6,
-            fg_color="transparent",
-            hover_color="#E2E8F0",
-            text_color="#64748B",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-        )
-        copy_btn.configure(command=lambda t=raw_text, b=copy_btn: self._copy_text_with_feedback(t, b))
-        copy_btn.pack(side="left")
-
-        # نص الرسالة الثابت تماماً
-        is_ar = has_arabic(raw_text)
-        wrap_w = max(380, self.chat_scroll.winfo_width() - 95)
-        body_lbl = ctk.CTkLabel(
-            card,
-            text=format_rtl_display(raw_text) if is_ar else raw_text,
-            text_color="#0F172A",
-            justify="right" if is_ar else "left",
-            anchor="e" if is_ar else "w",
-            wraplength=wrap_w,
-            font=ctk.CTkFont(family="Segoe UI" if is_ar else "Consolas", size=13),
-        )
-        body_lbl.pack(fill="x", padx=14, pady=(2, 10))
-        self._msg_labels.append(body_lbl)
-
-        # أزرار سريعة لتنبيهات الشبكة (حجر نهائي / سماح دائم)
-        if net_alert_id is not None:
-            btn_row = ctk.CTkFrame(card, fg_color="transparent")
-            btn_row.pack(fill="x", padx=12, pady=(0, 10))
-
-            def _handle_net(act, aid, row_frame):
-                res_msg = agent.resolve_network_alert(act, aid)
-                row_frame.destroy()
-                self._refresh_status_labels()
-                self.append_chat("الأمان", res_msg)
-
-            ctk.CTkButton(
-                btn_row,
-                text="✅ سماح دائم",
-                width=115,
-                height=30,
-                corner_radius=8,
-                fg_color="#10B981",
-                hover_color="#059669",
-                text_color="#FFFFFF",
-                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-                command=lambda a=net_alert_id, rf=btn_row: _handle_net("allow", a, rf),
-            ).pack(side="right", padx=(0, 6))
-
-            ctk.CTkButton(
-                btn_row,
-                text="🔒 حجر نهائي",
-                width=115,
-                height=30,
-                corner_radius=8,
-                fg_color="#DC2626",
-                hover_color="#B91C1C",
-                text_color="#FFFFFF",
-                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-                command=lambda a=net_alert_id, rf=btn_row: _handle_net("kill", a, rf),
-            ).pack(side="right")
-
-        self.after(20, self._scroll_to_bottom)
-
-    def append_screenshot(self, photo_path, caption=""):
-        if not photo_path or not os.path.exists(photo_path):
-            return
-
-        card = ctk.CTkFrame(
-            self.chat_scroll, fg_color="#FFFFFF", corner_radius=12, border_width=1, border_color="#E2E8F0"
-        )
-        card.pack(fill="x", padx=8, pady=5)
-
-        header = ctk.CTkFrame(card, fg_color="transparent")
-        header.pack(fill="x", padx=12, pady=(8, 4))
-        ctk.CTkLabel(
-            header,
-            text=format_rtl_display(f"📸 {caption or 'لقطة شاشة الجهاز'}"),
-            text_color="#059669",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        ).pack(side="right")
-
-        if PIL_OK:
+        STATE.add_message("Nightmares", str(text), msg_type="chat", net_alert_id=net_alert_id)
+        if _is_telegram_ready():
             try:
-                pil_img = Image.open(photo_path)
-                max_w = 480
-                ratio = max_w / float(pil_img.width)
-                new_h = max(130, int(float(pil_img.height) * ratio))
-                ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(max_w, new_h))
-                self._chat_ctk_images.append(ctk_img)
-                ctk.CTkLabel(card, image=ctk_img, text="").pack(anchor="e", padx=14, pady=4)
+                return orig_send(text, reply_markup=reply_markup)
             except Exception:
-                pass
+                return False
+        return True
 
-        actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.pack(fill="x", padx=14, pady=(4, 10))
-        ctk.CTkButton(
-            actions,
-            text="🔍 فتح الصورة بالحجم الكامل",
-            width=190,
-            height=30,
-            corner_radius=8,
-            fg_color="#EFF6FF",
-            hover_color="#DBEAFE",
-            text_color="#1D4ED8",
-            border_width=1,
-            border_color="#BFDBFE",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=lambda p=photo_path: os.startfile(p),
-        ).pack(side="right")
+    agent.send_telegram = bridged_send
+    agent.on_screenshot_ready = lambda path, cap="": STATE.add_message(
+        "Nightmares", cap or "لقطة شاشة الجهاز", msg_type="screenshot", image_path=path
+    )
+    agent.on_status_change = lambda msg="": setattr(STATE, "working_status", str(msg or ""))
 
-        self.after(20, self._scroll_to_bottom)
+    threading.Thread(target=agent.monitor_network, daemon=True).start()
+    _check_ollama_async()
+    _check_updates_async()
 
-    # ===================== نظام الإشعارات والتحديث السحابي =====================
-    def _check_for_updates_async(self):
-        def _worker():
-            try:
-                r = requests.get(UPDATE_JSON_URL, timeout=6)
-                if r.status_code == 200:
-                    data = r.json()
-                    self.latest_update = data
-                    if data.get("version") and data.get("version") != CURRENT_VERSION:
-                        self.after(
-                            0,
-                            lambda: self.notif_btn.configure(
-                                text="🔔 تحديث جديد (1)",
-                                fg_color="#DC2626",
-                                hover_color="#B91C1C",
-                                text_color="#FFFFFF",
-                                border_color="#DC2626",
-                            ),
-                        )
-            except Exception:
-                pass
+    STATE.add_message(
+        "النظام",
+        f"أهلاً بك في Nightmares Agent (الإصدار {CURRENT_VERSION}).\n"
+        "• جاهز لتنفيذ جميع المهام المكتبية وأوامر النظام (Word، Excel، ضغط الملفات، CMD، ولقطات الشاشة).\n"
+        "• يمكنك تحديد ونسخ أي جملة بحرية أو نسخ الرسالة كاملة بضغطة زر.",
+    )
 
-        threading.Thread(target=_worker, daemon=True).start()
 
-    def open_notifications_dialog(self):
-        win = ctk.CTkToplevel(self)
-        win.title("الإشعارات والتحديثات")
-        win.geometry("480x320")
-        win.configure(fg_color="#F8FAFC")
-        win.grab_set()
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nightmares Agent v__VERSION__ — الوكيل الذكي المستقل</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --panel: #ffffff;
+    --panel-soft: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --blue: #2563eb;
+    --blue-dark: #1d4ed8;
+    --green: #10b981;
+    --green-dark: #059669;
+    --red: #dc2626;
+    --red-dark: #b91c1c;
+    --amber-bg: #fffbeb;
+    --amber-border: #f59e0b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI", Tahoma, Arial, sans-serif; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden; }
+  .app { display: flex; height: 100vh; padding: 14px; gap: 14px; }
 
-        data = self.latest_update
-        if not data or data.get("version") == CURRENT_VERSION:
-            ctk.CTkLabel(
-                win,
-                text=format_rtl_display(f"أنت تستخدم أحدث إصدار حالياً (v{CURRENT_VERSION})."),
-                text_color="#475569",
-                font=ctk.CTkFont(family="Segoe UI", size=14),
-            ).pack(pady=85)
-            ctk.CTkButton(
-                win,
-                text="🔄 فحص التحديثات الآن",
-                fg_color="#2563EB",
-                hover_color="#1D4ED8",
-                command=lambda: [self._check_for_updates_async(), win.destroy()],
-            ).pack()
+  .sidebar {
+    width: 290px; flex-shrink: 0; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 16px; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  }
+  .sb-title {
+    background: var(--panel-soft); border: 1px solid var(--border); border-radius: 10px;
+    text-align: center; font-weight: 700; font-size: 14px; padding: 10px;
+  }
+  .sb-section { font-size: 12px; font-weight: 700; color: var(--muted); margin-top: 4px; }
+  .btn {
+    border: none; border-radius: 10px; padding: 10px 12px; font-size: 13px; font-weight: 700;
+    cursor: pointer; transition: 0.15s ease; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .btn:active { transform: scale(0.98); }
+  .btn-blue { background: var(--blue); color: #fff; }
+  .btn-blue:hover { background: var(--blue-dark); }
+  .btn-green { background: var(--green); color: #fff; }
+  .btn-green:hover { background: var(--green-dark); }
+  .btn-red { background: var(--red); color: #fff; }
+  .btn-red:hover { background: var(--red-dark); }
+  .btn-soft { background: var(--panel-soft); color: #1e293b; border: 1px solid var(--border); }
+  .btn-soft:hover { background: #e2e8f0; }
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .seg-active { background: var(--blue) !important; color: #fff !important; border-color: var(--blue) !important; }
+  .sb-spacer { flex: 1; }
+
+  .main {
+    flex: 1; min-width: 0; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 16px; display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  }
+  .topbar {
+    background: var(--panel-soft); border-bottom: 1px solid var(--border);
+    padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .top-right, .top-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    padding: 5px 12px; border-radius: 8px; font-size: 12px; font-weight: 700;
+    border: 1px solid transparent; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .pill-local { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; }
+  .pill-cloud { background: #f5f3ff; border-color: #ddd6fe; color: #6d28d9; }
+  .pill-direct { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+  .pill-silent { background: #fffbeb; border-color: #fde68a; color: #b45309; }
+  .working-badge { font-size: 12px; font-weight: 700; color: var(--blue); }
+  .ollama-status { font-size: 12px; font-weight: 700; }
+  .notif-btn { padding: 6px 12px; font-size: 12px; border-radius: 8px; }
+
+  .chat-list {
+    flex: 1; overflow-y: auto; padding: 16px; background: var(--panel-soft);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .card {
+    background: #fff; border: 1px solid var(--border); border-radius: 14px;
+    padding: 12px 16px; max-width: 92%; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+  }
+  .card-user { background: #eff6ff; border-color: #bfdbfe; align-self: flex-start; min-width: 240px; }
+  .card-agent { background: #ffffff; border-color: #e2e8f0; align-self: stretch; max-width: 100%; }
+  .card-sys { background: #f1f5f9; border-color: #cbd5e1; align-self: stretch; max-width: 100%; }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;
+    user-select: none;
+  }
+  .sender-wrap { display: flex; align-items: center; gap: 8px; }
+  .sender { font-size: 12px; font-weight: 700; }
+  .sender-user { color: #1d4ed8; }
+  .sender-agent { color: #059669; }
+  .sender-sys { color: #475569; }
+  .time { font-size: 11px; color: #94a3b8; }
+  .copy-btn {
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    color: var(--muted); font-size: 11px; font-weight: 700; padding: 3px 8px; cursor: pointer;
+  }
+  .copy-btn:hover { background: #e2e8f0; color: var(--text); }
+  .msg-body {
+    font-size: 14px; line-height: 1.7; color: #0f172a;
+    white-space: pre-wrap; word-break: break-word;
+    user-select: text; -webkit-user-select: text; direction: rtl; unicode-bidi: plaintext;
+  }
+  .shot-img {
+    max-width: 520px; width: 100%; border-radius: 10px; border: 1px solid var(--border);
+    margin: 8px 0; display: block;
+  }
+  .card-actions { display: flex; gap: 8px; margin-top: 10px; }
+
+  .approval-bar {
+    display: none; background: var(--amber-bg); border-top: 1px solid var(--amber-border);
+    border-bottom: 1px solid var(--amber-border); padding: 10px 16px;
+    align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .approval-bar.show { display: flex; }
+  .approval-txt { font-size: 13px; font-weight: 700; color: #92400e; }
+
+  .input-bar {
+    padding: 12px 14px; background: #fff; border-top: 1px solid var(--border);
+    display: flex; align-items: flex-end; gap: 10px;
+  }
+  .chat-input {
+    flex: 1; min-height: 46px; max-height: 140px; resize: none;
+    border: 1px solid #cbd5e1; border-radius: 12px; padding: 11px 14px;
+    font-size: 14px; line-height: 1.5; background: var(--panel-soft); color: var(--text);
+    outline: none; direction: rtl;
+  }
+  .chat-input:focus { border-color: var(--blue); background: #fff; box-shadow: 0 0 0 3px rgba(37,99,235,0.12); }
+  .send-btn { height: 46px; padding: 0 22px; font-size: 14px; border-radius: 12px; }
+
+  .modal-bg {
+    display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
+    align-items: center; justify-content: center; z-index: 100;
+  }
+  .modal-bg.show { display: flex; }
+  .modal {
+    background: #fff; width: 470px; max-width: 92vw; border-radius: 16px; padding: 20px;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.22); display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal h3 { font-size: 16px; color: var(--text); }
+  .field label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 5px; }
+  .field input {
+    width: 100%; padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px;
+    font-size: 13px; direction: ltr; text-align: left; outline: none;
+  }
+  .field input:focus { border-color: var(--blue); }
+  .modal-box {
+    background: var(--panel-soft); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; max-height: 240px; overflow-y: auto; font-size: 13px; line-height: 1.6; white-space: pre-wrap;
+  }
+  .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="sb-title">لوحة التحكم والإعدادات</div>
+
+    <button class="btn btn-blue" onclick="openCredsModal()">🔗 ربط تيليغرام / API</button>
+    <button id="tgBtn" class="btn btn-green" onclick="toggleTelegram()">▶️ تشغيل بوت تيليغرام</button>
+
+    <div class="sb-section">العقل النشط:</div>
+    <div class="btn-row">
+      <button id="btnLocal" class="btn btn-soft" onclick="setProvider('ollama')">🧠 محلي</button>
+      <button id="btnCloud" class="btn btn-soft" onclick="setProvider('gemini')">⚡ سحابي</button>
+    </div>
+
+    <div class="sb-section">وضع التنفيذ:</div>
+    <div class="btn-row">
+      <button id="btnDirect" class="btn btn-soft" onclick="setExecMode('direct')">🖥️ مباشر</button>
+      <button id="btnSilent" class="btn btn-soft" onclick="setExecMode('silent')">🔄 في الخلفية</button>
+    </div>
+
+    <div class="sb-section">الأمان والحماية:</div>
+    <button id="btnWhitelist" class="btn btn-soft" onclick="showSecurityList('whitelist')">✅ القائمة البيضاء (0)</button>
+    <button id="btnQuarantine" class="btn btn-soft" onclick="showSecurityList('quarantine')">🔒 الحجر (0)</button>
+
+    <div class="sb-spacer"></div>
+    <button id="taskToggleBtn" class="btn btn-red" onclick="toggleTask()">⏹️ إيقاف المهمة</button>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="top-right">
+        <div id="modelPill" class="pill pill-local">🧠 محلي • qwen3:8b</div>
+        <div id="modePill" class="pill pill-direct">🖥️ مباشر</div>
+        <span id="workBadge" class="working-badge"></span>
+      </div>
+      <div class="top-left">
+        <span id="ollamaStatus" class="ollama-status">● جارٍ الفحص...</span>
+        <button id="notifBtn" class="btn btn-soft notif-btn" onclick="openUpdateModal()">🔔 الإشعارات</button>
+      </div>
+    </header>
+
+    <section id="chatList" class="chat-list"></section>
+
+    <div id="approvalBar" class="approval-bar">
+      <span class="approval-txt">🛡️ فلتر الأمان ينتظر قرارك لتنفيذ الأمر الحساس:</span>
+      <div style="display:flex; gap:8px;">
+        <button class="btn btn-green" onclick="sendApproval('approve')">✅ موافق (نفّذ)</button>
+        <button class="btn btn-red" onclick="sendApproval('reject')">❌ رفض (إلغاء)</button>
+      </div>
+    </div>
+
+    <footer class="input-bar">
+      <textarea id="msgInput" class="chat-input" rows="1" placeholder="اكتب أمرك أو رسالتك هنا... (Enter للإرسال، Shift+Enter لسطر جديد)"></textarea>
+      <button class="btn btn-blue send-btn" onclick="sendMessage()">إرسال ◀</button>
+    </footer>
+  </main>
+</div>
+
+<div id="credsModal" class="modal-bg">
+  <div class="modal">
+    <h3>🔗 ربط تيليغرام وإعدادات API</h3>
+    <div class="field">
+      <label>رقم المعرّف (Telegram Chat ID):</label>
+      <input id="inChatId" type="text" placeholder="مثال: 123456789">
+    </div>
+    <div class="field">
+      <label>توكن البوت (Telegram Bot Token):</label>
+      <input id="inBotToken" type="password" placeholder="123456:ABC-DEF...">
+    </div>
+    <div class="field">
+      <label>مفتاح Gemini API (للوضع السحابي):</label>
+      <input id="inGeminiKey" type="password" placeholder="AIza...">
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-soft" onclick="closeModal('credsModal')">إلغاء</button>
+      <button class="btn btn-blue" onclick="saveCredentials()">💾 حفظ الإعدادات</button>
+    </div>
+  </div>
+</div>
+
+<div id="updateModal" class="modal-bg">
+  <div class="modal">
+    <h3 id="updTitle">🔔 الإشعارات والتحديثات</h3>
+    <div id="updBody" class="modal-box">لا توجد تحديثات جديدة حالياً.</div>
+    <div class="modal-footer">
+      <button class="btn btn-soft" onclick="closeModal('updateModal')">إغلاق</button>
+      <button id="updCheckBtn" class="btn btn-blue" onclick="recheckUpdates()">🔄 فحص الآن</button>
+      <button id="updApplyBtn" class="btn btn-green" style="display:none;" onclick="applyUpdate()">⬇️ تحميل وتثبيت التحديث الآن</button>
+    </div>
+  </div>
+</div>
+
+<div id="secModal" class="modal-bg">
+  <div class="modal">
+    <h3 id="secTitle">الأمان والحماية</h3>
+    <div id="secBody" class="modal-box"></div>
+    <div class="modal-footer">
+      <button class="btn btn-blue" onclick="closeModal('secModal')">إغلاق</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let lastMsgId = 0;
+let renderedIds = new Set();
+let currentState = null;
+
+async function api(path, payload) {
+  const opts = payload !== undefined
+    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }
+    : { method: "GET" };
+  const res = await fetch(path, opts);
+  return await res.json();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function copyText(text, btn) {
+  navigator.clipboard.writeText(text).then(() => {
+    const old = btn.textContent;
+    btn.textContent = "✓ تم النسخ";
+    btn.style.color = "#059669";
+    setTimeout(() => { btn.textContent = old; btn.style.color = ""; }, 1400);
+  });
+}
+
+function appendMessageCard(m) {
+  if (renderedIds.has(m.id)) return;
+  renderedIds.add(m.id);
+
+  const list = document.getElementById("chatList");
+  const card = document.createElement("div");
+  const isUser = m.sender === "أنت";
+  const isAgent = m.sender === "Nightmares";
+  card.className = "card " + (isUser ? "card-user" : (isAgent ? "card-agent" : "card-sys"));
+
+  const hdr = document.createElement("div");
+  hdr.className = "card-hdr";
+
+  const senderWrap = document.createElement("div");
+  senderWrap.className = "sender-wrap";
+  const senderCls = isUser ? "sender-user" : (isAgent ? "sender-agent" : "sender-sys");
+  const icon = isUser ? "👤" : (isAgent ? "🤖" : "ℹ️");
+  senderWrap.innerHTML = `<span class="sender ${senderCls}">${icon} ${escapeHtml(m.sender)}</span><span class="time">${escapeHtml(m.time)}</span>`;
+  hdr.appendChild(senderWrap);
+
+  if (m.type !== "screenshot") {
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "copy-btn";
+    copyBtn.textContent = "📋 نسخ";
+    copyBtn.onclick = () => copyText(m.text, copyBtn);
+    hdr.appendChild(copyBtn);
+  }
+  card.appendChild(hdr);
+
+  if (m.type === "screenshot" && m.img_id) {
+    const cap = document.createElement("div");
+    cap.className = "msg-body";
+    cap.textContent = m.text;
+    card.appendChild(cap);
+
+    const img = document.createElement("img");
+    img.className = "shot-img";
+    img.src = "/api/image?id=" + encodeURIComponent(m.img_id);
+    card.appendChild(img);
+
+    const act = document.createElement("div");
+    act.className = "card-actions";
+    const openBtn = document.createElement("button");
+    openBtn.className = "btn btn-soft";
+    openBtn.textContent = "🔍 فتح الصورة بالحجم الكامل";
+    openBtn.onclick = () => api("/api/open_image", { id: m.img_id });
+    act.appendChild(openBtn);
+    card.appendChild(act);
+  } else {
+    const body = document.createElement("div");
+    body.className = "msg-body";
+    body.textContent = m.text;
+    card.appendChild(body);
+  }
+
+  if (m.net_alert_id && !m.net_resolved) {
+    const act = document.createElement("div");
+    act.className = "card-actions";
+    act.id = "alert-btns-" + m.net_alert_id;
+
+    const allowBtn = document.createElement("button");
+    allowBtn.className = "btn btn-green";
+    allowBtn.textContent = "✅ سماح دائم";
+    allowBtn.onclick = async () => {
+      await api("/api/net_alert", { action: "allow", id: m.net_alert_id });
+      act.remove();
+    };
+
+    const killBtn = document.createElement("button");
+    killBtn.className = "btn btn-red";
+    killBtn.textContent = "🔒 حجر نهائي";
+    killBtn.onclick = async () => {
+      await api("/api/net_alert", { action: "kill", id: m.net_alert_id });
+      act.remove();
+    };
+
+    act.appendChild(allowBtn);
+    act.appendChild(killBtn);
+    card.appendChild(act);
+  }
+
+  list.appendChild(card);
+  list.scrollTop = list.scrollHeight;
+}
+
+function updateUI(st) {
+  currentState = st;
+
+  const modelPill = document.getElementById("modelPill");
+  if (st.provider === "ollama") {
+    modelPill.className = "pill pill-local";
+    modelPill.textContent = `🧠 محلي • ${st.model_name}`;
+  } else {
+    modelPill.className = "pill pill-cloud";
+    modelPill.textContent = `⚡ سحابي • ${st.model_name}`;
+  }
+
+  const modePill = document.getElementById("modePill");
+  if (st.exec_mode === "silent") {
+    modePill.className = "pill pill-silent";
+    modePill.textContent = "🔄 في الخلفية";
+  } else {
+    modePill.className = "pill pill-direct";
+    modePill.textContent = "🖥️ مباشر";
+  }
+
+  document.getElementById("workBadge").textContent = st.working_status || "";
+  const ol = document.getElementById("ollamaStatus");
+  ol.textContent = st.ollama_status;
+  ol.style.color = st.ollama_color;
+
+  document.getElementById("btnLocal").classList.toggle("seg-active", st.provider === "ollama");
+  document.getElementById("btnCloud").classList.toggle("seg-active", st.provider === "gemini");
+  document.getElementById("btnDirect").classList.toggle("seg-active", st.exec_mode === "direct");
+  document.getElementById("btnSilent").classList.toggle("seg-active", st.exec_mode === "silent");
+
+  document.getElementById("btnWhitelist").textContent = `✅ القائمة البيضاء (${st.whitelist_count})`;
+  document.getElementById("btnQuarantine").textContent = `🔒 الحجر (${st.quarantine_count})`;
+
+  const tgBtn = document.getElementById("tgBtn");
+  tgBtn.textContent = st.telegram_running ? "✅ بوت تيليغرام متصل" : "▶️ تشغيل بوت تيليغرام";
+
+  const tBtn = document.getElementById("taskToggleBtn");
+  if (st.is_task_paused) {
+    tBtn.className = "btn btn-green";
+    tBtn.textContent = "▶️ استكمال المهمة";
+  } else {
+    tBtn.className = "btn btn-red";
+    tBtn.textContent = "⏹️ إيقاف المهمة";
+  }
+
+  const notifBtn = document.getElementById("notifBtn");
+  if (st.has_update) {
+    notifBtn.className = "btn btn-red notif-btn";
+    notifBtn.textContent = "🔔 تحديث جديد (1)";
+  } else {
+    notifBtn.className = "btn btn-soft notif-btn";
+    notifBtn.textContent = "🔔 الإشعارات";
+  }
+
+  document.getElementById("approvalBar").classList.toggle("show", Boolean(st.pending_approval));
+
+  (st.resolved_alerts || []).forEach(aid => {
+    const el = document.getElementById("alert-btns-" + aid);
+    if (el) el.remove();
+  });
+
+  (st.messages || []).forEach(m => {
+    appendMessageCard(m);
+    if (m.id > lastMsgId) lastMsgId = m.id;
+  });
+}
+
+async function pollState() {
+  try {
+    const st = await api("/api/state?since=" + lastMsgId);
+    updateUI(st);
+  } catch (e) {}
+}
+
+async function sendMessage() {
+  const inp = document.getElementById("msgInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = "";
+  inp.style.height = "46px";
+  await api("/api/send", { text });
+  pollState();
+}
+
+async function setProvider(p) {
+  const res = await api("/api/provider", { provider: p });
+  if (!res.ok && res.error) alert(res.error);
+  pollState();
+}
+
+async function setExecMode(m) {
+  await api("/api/exec_mode", { mode: m });
+  pollState();
+}
+
+async function toggleTask() {
+  await api("/api/toggle_task", {});
+  pollState();
+}
+
+async function sendApproval(decision) {
+  await api("/api/approval", { decision });
+  pollState();
+}
+
+async function toggleTelegram() {
+  const res = await api("/api/telegram_toggle", {});
+  if (!res.ok && res.message) alert(res.message);
+  pollState();
+}
+
+async function openCredsModal() {
+  const data = await api("/api/credentials");
+  document.getElementById("inChatId").value = data.chat_id || "";
+  document.getElementById("inBotToken").value = data.bot_token || "";
+  document.getElementById("inGeminiKey").value = data.gemini_key || "";
+  document.getElementById("credsModal").classList.add("show");
+}
+
+async function saveCredentials() {
+  await api("/api/credentials", {
+    chat_id: document.getElementById("inChatId").value.trim(),
+    bot_token: document.getElementById("inBotToken").value.trim(),
+    gemini_key: document.getElementById("inGeminiKey").value.trim(),
+  });
+  closeModal("credsModal");
+  pollState();
+}
+
+async function showSecurityList(kind) {
+  const data = await api("/api/security?kind=" + kind);
+  document.getElementById("secTitle").textContent = kind === "whitelist" ? "✅ القائمة البيضاء" : "🔒 الملفات المحجورة";
+  document.getElementById("secBody").textContent = (data.items && data.items.length)
+    ? data.items.map(x => "• " + x).join("\n")
+    : "القائمة فارغة حالياً.";
+  document.getElementById("secModal").classList.add("show");
+}
+
+function openUpdateModal() {
+  const st = currentState;
+  const applyBtn = document.getElementById("updApplyBtn");
+  const checkBtn = document.getElementById("updCheckBtn");
+  if (st && st.has_update && st.update_info) {
+    document.getElementById("updTitle").textContent = `🔔 ${st.update_info.title || "تحديث جديد"} (v${st.update_info.version})`;
+    document.getElementById("updBody").textContent = st.update_info.message || "يتوفر إصدار جديد جاهز للتثبيت.";
+    applyBtn.style.display = "inline-flex";
+    checkBtn.style.display = "none";
+  } else {
+    document.getElementById("updTitle").textContent = "🔔 الإشعارات والتحديثات";
+    document.getElementById("updBody").textContent = `أنت تستخدم أحدث إصدار حالياً (v${st ? st.version : ""}).`;
+    applyBtn.style.display = "none";
+    checkBtn.style.display = "inline-flex";
+  }
+  document.getElementById("updateModal").classList.add("show");
+}
+
+async function recheckUpdates() {
+  await api("/api/check_updates", {});
+  closeModal("updateModal");
+  setTimeout(pollState, 1200);
+}
+
+async function applyUpdate() {
+  const btn = document.getElementById("updApplyBtn");
+  btn.disabled = true;
+  btn.textContent = "⏳ جارٍ التحميل والتثبيت...";
+  const res = await api("/api/apply_update", {});
+  if (res.ok) {
+    alert("تم تثبيت التحديث الجديد بنجاح! سيتم إعادة تشغيل التطبيق الآن.");
+    window.close();
+  } else {
+    alert("فشل التحديث: " + (res.error || "خطأ غير معروف"));
+    btn.disabled = false;
+    btn.textContent = "⬇️ تحميل وتثبيت التحديث الآن";
+  }
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.remove("show");
+}
+
+const msgInput = document.getElementById("msgInput");
+msgInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+msgInput.addEventListener("input", () => {
+  msgInput.style.height = "46px";
+  msgInput.style.height = Math.min(140, msgInput.scrollHeight) + "px";
+});
+
+window.addEventListener("beforeunload", () => {
+  try { navigator.sendBeacon("/api/closing", "{}"); } catch (e) {}
+});
+
+setInterval(pollState, 750);
+setInterval(() => { fetch("/api/ping").catch(() => {}); }, 2500);
+pollState();
+</script>
+</body>
+</html>
+""".replace("__VERSION__", CURRENT_VERSION)
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        p = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if p == "/":
+            STATE.client_connected = True
+            STATE.last_ping = time.time()
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
-        title = data.get("title", "تحديث النظام")
-        ver = data.get("version", CURRENT_VERSION)
-        ctk.CTkLabel(
-            win,
-            text=format_rtl_display(f"{title} (الإصدار {ver})"),
-            text_color="#0F172A",
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
-        ).pack(pady=(18, 8))
-
-        msg_frame = ctk.CTkFrame(win, fg_color="#FFFFFF", corner_radius=10, border_width=1, border_color="#CBD5E1")
-        msg_frame.pack(fill="x", padx=24, pady=8)
-        ctk.CTkLabel(
-            msg_frame,
-            text=format_rtl_display(data.get("message", "")),
-            text_color="#1E293B",
-            justify="right",
-            anchor="e",
-            wraplength=400,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-        ).pack(fill="x", padx=14, pady=14)
-
-        def apply_update():
-            agent_url = data.get("agent_url") or DEFAULT_AGENT_URL
-            gui_url = data.get("gui_url") or DEFAULT_GUI_URL
-            try:
-                r_agent = requests.get(agent_url, timeout=25)
-                if r_agent.status_code == 200 and len(r_agent.text) > 500:
-                    with open(os.path.join(BASE_DIR, "manus_agent.py"), "w", encoding="utf-8") as f:
-                        f.write(r_agent.text)
-
-                r_gui = requests.get(gui_url, timeout=25)
-                if r_gui.status_code == 200 and len(r_gui.text) > 500:
-                    with open(os.path.join(BASE_DIR, "manus_gui.py"), "w", encoding="utf-8") as f:
-                        f.write(r_gui.text)
-
-                messagebox.showinfo("تم التحديث بنجاح", "تم تثبيت التحديث الجديد! سيتم إعادة تشغيل التطبيق الآن.")
-                win.destroy()
-                if getattr(sys, "frozen", False):
-                    subprocess.Popen([sys.executable])
-                else:
-                    subprocess.Popen([sys.executable] + sys.argv)
-                self.destroy()
-            except Exception as e:
-                messagebox.showerror("خطأ في التحديث", f"تعذر تحميل التحديث:\n{e}")
-
-        ctk.CTkButton(
-            win,
-            text="⬇️ تحميل وتثبيت التحديث الآن",
-            fg_color="#10B981",
-            hover_color="#059669",
-            text_color="#FFFFFF",
-            height=40,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            command=apply_update,
-        ).pack(pady=16)
-
-    # ===================== إرسال الأوامر والتحكم =====================
-    def _set_task_btn_running(self):
-        self.is_task_paused = False
-        self.task_toggle_btn.configure(text="⏹️ إيقاف المهمة", fg_color="#DC2626", hover_color="#B91C1C")
-
-    def _set_task_btn_paused(self):
-        self.is_task_paused = True
-        self.task_toggle_btn.configure(text="▶️ استكمال المهمة", fg_color="#10B981", hover_color="#059669")
-
-    def on_send(self):
-        text = self.entry.get().strip()
-        if not text:
+        if p == "/api/ping":
+            STATE.client_connected = True
+            STATE.last_ping = time.time()
+            self._send_json({"ok": True})
             return
-        self.entry.delete(0, "end")
-        self._set_task_btn_running()
-        self._set_working_status("⏳ جارٍ التفكير والتنفيذ...")
-        self.append_chat("أنت", text)
-        threading.Thread(target=agent.start_or_resume_task, args=(text,), daemon=True).start()
 
-    def _show_approval_bar(self, show):
-        if show:
-            self.approval_bar.grid(row=2, column=0, sticky="ew", padx=12, pady=6)
-        else:
-            self.approval_bar.grid_forget()
-
-    def _decide_approval(self, decision):
-        tid = self.pending_approval_task_id
-        self.pending_approval_task_id = None
-        self._show_approval_bar(False)
-        self._set_working_status("⚙️ جارٍ التنفيذ...")
-        threading.Thread(target=agent.resume_approval_decision, args=(decision, tid), daemon=True).start()
-
-    # ===================== تحديث الشريط العلوي والأزرار بصمت =====================
-    def _refresh_status_labels(self):
-        prov = agent.get_active_provider()
-        mode = agent.get_exec_mode()
-
-        if prov == "ollama":
-            self.model_pill.configure(fg_color="#EFF6FF", border_color="#BFDBFE")
-            self.model_lbl.configure(text=format_rtl_display(f"🧠 محلي • {agent.OLLAMA_MODEL}"), text_color="#1D4ED8")
-        else:
-            self.model_pill.configure(fg_color="#F5F3FF", border_color="#DDD6FE")
-            self.model_lbl.configure(text=format_rtl_display(f"⚡ سحابي • {agent.GEMINI_MODEL}"), text_color="#6D28D9")
-
-        if mode == "silent":
-            self.mode_pill.configure(fg_color="#FFFBEB", border_color="#FDE68A")
-            self.mode_lbl.configure(text=format_rtl_display("🔄 في الخلفية"), text_color="#B45309")
-        else:
-            self.mode_pill.configure(fg_color="#ECFDF5", border_color="#A7F3D0")
-            self.mode_lbl.configure(text=format_rtl_display("🖥️ مباشر"), text_color="#047857")
-
-        active_style = dict(fg_color="#2563EB", hover_color="#1D4ED8", text_color="#FFFFFF", border_width=0)
-        inactive_style = dict(fg_color="#F1F5F9", hover_color="#E2E8F0", text_color="#334155", border_width=1, border_color="#CBD5E1")
-
-        self.btn_prov_ollama.configure(**(active_style if prov == "ollama" else inactive_style))
-        self.btn_prov_gemini.configure(**(active_style if prov == "gemini" else inactive_style))
-        self.btn_mode_direct.configure(**(active_style if mode == "direct" else inactive_style))
-        self.btn_mode_silent.configure(**(active_style if mode == "silent" else inactive_style))
-
-        self.btn_whitelist.configure(text=f"✅ القائمة البيضاء ({len(agent.whitelist)})")
-        self.btn_quarantine.configure(text=f"🔒 الحجر ({len(agent.get_quarantine_files())})")
-
-    def _check_ollama_async(self):
-        def _worker():
-            try:
-                r = requests.get(f"{agent.OLLAMA_URL}/api/tags", timeout=3)
-                if r.status_code == 200:
-                    txt, color = "● المحرك جاهز", "#059669"
-                else:
-                    txt, color = "● المحرك غير متصل", "#D97706"
-            except Exception:
-                txt, color = "● المحرك متوقف", "#DC2626"
-            self.after(0, lambda: self.ollama_lbl.configure(text=txt, text_color=color))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _switch_provider(self, prov):
-        if prov == "gemini" and not agent._get_valid_gemini_keys():
-            messagebox.showwarning("تنبيه", "أضف مفتاح Gemini API أولاً من زر «ربط تيليغرام / API».")
+        if p == "/api/state":
+            STATE.client_connected = True
+            STATE.last_ping = time.time()
+            since = int((qs.get("since") or ["0"])[0])
+            self._send_json(STATE.snapshot(since_id=since))
             return
-        agent.set_active_provider(prov)
-        self._refresh_status_labels()
 
-    def _switch_exec_mode(self, mode):
-        agent.set_exec_mode(mode)
-        self._refresh_status_labels()
+        if p == "/api/image":
+            img_id = (qs.get("id") or [""])[0]
+            fpath = STATE.images.get(img_id)
+            if not fpath or not os.path.isfile(fpath):
+                self.send_error(404)
+                return
+            with open(fpath, "rb") as f:
+                raw = f.read()
+            ctype = "image/png" if fpath.lower().endswith(".png") else "image/jpeg"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
 
-    def show_whitelist(self):
-        items = sorted(agent.whitelist)
-        self.append_chat("القائمة البيضاء", "\n".join(f"• {x}" for x in items) if items else "القائمة فارغة.")
+        if p == "/api/credentials":
+            valid_keys = agent._get_valid_gemini_keys()
+            self._send_json({
+                "chat_id": str(agent.CHAT_ID) if "ضع_رقم" not in str(agent.CHAT_ID) else "",
+                "bot_token": agent.BOT_TOKEN if "ضع_توكن" not in agent.BOT_TOKEN else "",
+                "gemini_key": valid_keys[0] if valid_keys else "",
+            })
+            return
 
-    def show_quarantine(self):
-        files = agent.get_quarantine_files()
-        self.append_chat("الحجر", "\n".join(f"• {f}" for f in files) if files else "لا توجد ملفات محجورة حالياً.")
+        if p == "/api/security":
+            kind = (qs.get("kind") or ["whitelist"])[0]
+            items = sorted(agent.whitelist) if kind == "whitelist" else agent.get_quarantine_files()
+            self._send_json({"items": items})
+            return
 
-    def toggle_task_state(self):
-        if not self.is_task_paused:
-            if agent.current_task_thread and agent.current_task_thread.is_alive():
-                agent.task_cancel_event.set()
-            self._set_task_btn_paused()
-            self._set_working_status("")
-        else:
-            agent.task_cancel_event.clear()
-            self._set_task_btn_running()
-            self._set_working_status("⏳ جارٍ استكمال المهمة...")
-            threading.Thread(target=agent.start_or_resume_task, args=("كمل",), daemon=True).start()
+        self.send_error(404)
 
-    # ===================== نافذة ربط تيليغرام و API =====================
-    def open_link_dialog(self):
-        win = ctk.CTkToplevel(self)
-        win.title("ربط تيليغرام وإعدادات API")
-        win.geometry("470x370")
-        win.configure(fg_color="#F8FAFC")
-        win.grab_set()
+    def do_POST(self):
+        p = urlparse(self.path).path
+        data = self._read_json()
 
-        lbl_style = dict(text_color="#0F172A", font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
-        entry_style = dict(
-            width=420,
-            height=36,
-            fg_color="#FFFFFF",
-            text_color="#0F172A",
-            border_width=1,
-            border_color="#CBD5E1",
-            corner_radius=8,
-        )
+        if p == "/api/send":
+            text = (data.get("text") or "").strip()
+            if text:
+                STATE.is_task_paused = False
+                STATE.working_status = "⏳ جارٍ التفكير والتنفيذ..."
+                STATE.add_message("أنت", text)
+                threading.Thread(target=agent.start_or_resume_task, args=(text,), daemon=True).start()
+            self._send_json({"ok": True})
+            return
 
-        ctk.CTkLabel(win, text=format_rtl_display("رقم المعرّف (Telegram Chat ID):"), **lbl_style).pack(anchor="e", padx=25, pady=(20, 4))
-        chat_entry = ctk.CTkEntry(win, **entry_style)
-        chat_entry.insert(0, str(agent.CHAT_ID) if "ضع_رقم" not in str(agent.CHAT_ID) else "")
-        chat_entry.pack(padx=25)
-        self._bind_arabic_shortcuts(chat_entry)
+        if p == "/api/provider":
+            prov = data.get("provider", "ollama")
+            if prov == "gemini" and not agent._get_valid_gemini_keys():
+                self._send_json({"ok": False, "error": "أضف مفتاح Gemini API أولاً من زر «ربط تيليغرام / API»."})
+                return
+            agent.set_active_provider(prov)
+            self._send_json({"ok": True})
+            return
 
-        ctk.CTkLabel(win, text=format_rtl_display("توكن البوت (Telegram Bot Token):"), **lbl_style).pack(anchor="e", padx=25, pady=(14, 4))
-        token_entry = ctk.CTkEntry(win, show="*", **entry_style)
-        token_entry.insert(0, agent.BOT_TOKEN if "ضع_توكن" not in agent.BOT_TOKEN else "")
-        token_entry.pack(padx=25)
-        self._bind_arabic_shortcuts(token_entry)
+        if p == "/api/exec_mode":
+            mode = data.get("mode", "direct")
+            agent.set_exec_mode(mode)
+            self._send_json({"ok": True})
+            return
 
-        ctk.CTkLabel(win, text=format_rtl_display("مفتاح Gemini API (للوضع السحابي):"), **lbl_style).pack(anchor="e", padx=25, pady=(14, 4))
-        gemini_entry = ctk.CTkEntry(win, show="*", **entry_style)
-        valid_keys = agent._get_valid_gemini_keys()
-        if valid_keys:
-            gemini_entry.insert(0, valid_keys[0])
-        gemini_entry.pack(padx=25)
-        self._bind_arabic_shortcuts(gemini_entry)
+        if p == "/api/toggle_task":
+            if not STATE.is_task_paused:
+                if agent.current_task_thread and agent.current_task_thread.is_alive():
+                    agent.task_cancel_event.set()
+                STATE.is_task_paused = True
+                STATE.working_status = ""
+            else:
+                agent.task_cancel_event.clear()
+                STATE.is_task_paused = False
+                STATE.working_status = "⏳ جارٍ استكمال المهمة..."
+                threading.Thread(target=agent.start_or_resume_task, args=("كمل",), daemon=True).start()
+            self._send_json({"ok": True})
+            return
 
-        def save_and_close():
-            cid = chat_entry.get().strip()
-            tok = token_entry.get().strip()
-            gkey = gemini_entry.get().strip()
+        if p == "/api/approval":
+            decision = data.get("decision", "reject")
+            tid = STATE.pending_approval_task_id
+            STATE.pending_approval_task_id = None
+            STATE.working_status = "⚙️ جارٍ التنفيذ..." if decision == "approve" else ""
+            threading.Thread(target=agent.resume_approval_decision, args=(decision, tid), daemon=True).start()
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/net_alert":
+            res_msg = agent.resolve_network_alert(data.get("action", ""), data.get("id", 0))
+            STATE.mark_alert_resolved(data.get("id", 0))
+            STATE.add_message("الأمان", res_msg)
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/open_image":
+            fpath = STATE.images.get(data.get("id", ""))
+            if fpath and os.path.isfile(fpath):
+                try:
+                    os.startfile(fpath)
+                except Exception:
+                    pass
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/credentials":
+            cid = (data.get("chat_id") or "").strip()
+            tok = (data.get("bot_token") or "").strip()
+            gkey = (data.get("gemini_key") or "").strip()
             if cid:
                 agent.CHAT_ID = cid
                 agent.set_setting("custom_chat_id", cid)
@@ -927,36 +948,123 @@ class NightmaresApp(ctk.CTk):
             if gkey:
                 agent.GEMINI_API_KEYS = [gkey]
                 agent.set_setting("custom_gemini_key", gkey)
-            self._refresh_status_labels()
-            win.destroy()
-
-        ctk.CTkButton(
-            win,
-            text="💾 حفظ الإعدادات",
-            fg_color="#2563EB",
-            hover_color="#1D4ED8",
-            text_color="#FFFFFF",
-            height=40,
-            width=180,
-            corner_radius=10,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            command=save_and_close,
-        ).pack(pady=24)
-
-    def toggle_telegram_bot(self):
-        if self.telegram_running:
-            messagebox.showinfo("تيليغرام", "بوت تيليغرام يعمل بالفعل في الخلفية.")
+            self._send_json({"ok": True})
             return
-        if not agent.BOT_TOKEN or "ضع_توكن" in agent.BOT_TOKEN or not agent.CHAT_ID or "ضع_رقم" in str(agent.CHAT_ID):
-            messagebox.showwarning("تنبيه", "أدخل رقم Chat ID وتوكن البوت أولاً من زر «ربط تيليغرام / API».")
+
+        if p == "/api/telegram_toggle":
+            if STATE.telegram_running:
+                self._send_json({"ok": False, "message": "بوت تيليغرام يعمل بالفعل في الخلفية."})
+                return
+            if not agent.BOT_TOKEN or "ضع_توكن" in agent.BOT_TOKEN or not agent.CHAT_ID or "ضع_رقم" in str(agent.CHAT_ID):
+                self._send_json({"ok": False, "message": "أدخل رقم Chat ID وتوكن البوت أولاً من زر «ربط تيليغرام / API»."})
+                return
+            STATE.telegram_running = True
+            STATE.telegram_thread = threading.Thread(target=agent.listen_telegram, daemon=True)
+            STATE.telegram_thread.start()
+            self._send_json({"ok": True})
             return
-        self.telegram_running = True
-        self.tg_toggle_btn.configure(text="✅ بوت تيليغرام متصل", fg_color="#059669")
-        self.telegram_thread = threading.Thread(target=agent.listen_telegram, daemon=True)
-        self.telegram_thread.start()
-        self._refresh_status_labels()
+
+        if p == "/api/check_updates":
+            _check_updates_async()
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/apply_update":
+            upd = STATE.latest_update or {}
+            agent_url = upd.get("agent_url") or DEFAULT_AGENT_URL
+            gui_url = upd.get("gui_url") or DEFAULT_GUI_URL
+            try:
+                STATE.updating = True
+                r_agent = requests.get(agent_url, timeout=25)
+                if r_agent.status_code == 200 and len(r_agent.text) > 500:
+                    with open(os.path.join(BASE_DIR, "manus_agent.py"), "w", encoding="utf-8") as f:
+                        f.write(r_agent.text)
+                r_gui = requests.get(gui_url, timeout=25)
+                if r_gui.status_code == 200 and len(r_gui.text) > 500:
+                    with open(os.path.join(BASE_DIR, "manus_gui.py"), "w", encoding="utf-8") as f:
+                        f.write(r_gui.text)
+                self._send_json({"ok": True})
+
+                def _restart():
+                    time.sleep(0.8)
+                    if getattr(sys, "frozen", False):
+                        subprocess.Popen([sys.executable])
+                    else:
+                        subprocess.Popen([sys.executable] + sys.argv)
+                    os._exit(0)
+
+                threading.Thread(target=_restart, daemon=True).start()
+            except Exception as e:
+                STATE.updating = False
+                self._send_json({"ok": False, "error": str(e)})
+            return
+
+        if p == "/api/closing":
+            STATE.last_ping = time.time() - 5.0
+            self._send_json({"ok": True})
+            return
+
+        self.send_error(404)
+
+
+def _find_app_browser():
+    candidates = [
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        shutil.which("chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _watchdog_exit():
+    while True:
+        time.sleep(2)
+        if STATE.updating:
+            continue
+        if STATE.client_connected and (time.time() - STATE.last_ping > 8.0):
+            os._exit(0)
+
+
+def run_app():
+    _setup_agent_bridge()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}"
+
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=_watchdog_exit, daemon=True).start()
+
+    browser = _find_app_browser()
+    if browser:
+        profile_dir = os.path.join(BASE_DIR, "ui_profile")
+        os.makedirs(profile_dir, exist_ok=True)
+        STATE.browser_proc = subprocess.Popen(
+            [
+                browser,
+                f"--app={url}",
+                f"--user-data-dir={profile_dir}",
+                "--window-size=1180,740",
+                "--disable-extensions",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]
+        )
+    else:
+        webbrowser.open(url)
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        os._exit(0)
 
 
 if __name__ == "__main__":
-    app = NightmaresApp()
-    app.mainloop()
+    run_app()

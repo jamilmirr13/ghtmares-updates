@@ -90,7 +90,14 @@ AUTO_SEND_EXTENSIONS = (".xlsx", ".docx", ".pdf", ".csv", ".txt", ".pptx", ".png
 
 # دالة ربط لعرض الصور ولقطات الشاشة مباشرة داخل واجهة التطبيق
 on_screenshot_ready = None
+on_status_change = None
 
+def _notify_status(msg=""):
+    if callable(on_status_change):
+        try:
+            on_status_change(msg)
+        except Exception:
+            pass
 DEFAULT_WHITELIST = [
     "msedge.exe", "chrome.exe", "firefox.exe", "svchost.exe", "searchhost.exe",
     "searchapp.exe", "wermgr.exe", "python.exe", "pythonw.exe", "smartscreen.exe",

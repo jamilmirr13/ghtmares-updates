@@ -41,6 +41,20 @@ try:
 except ImportError:
     GUI_AVAILABLE = False
 
+try:
+    import docx
+    from docx.oxml import OxmlElement
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    DOCX_AVAILABLE = True
+except ImportError:
+    DOCX_AVAILABLE = False
+
+try:
+    import openpyxl
+    OPENPYXL_AVAILABLE = True
+except ImportError:
+    OPENPYXL_AVAILABLE = False
+
 # ===================== الإعدادات الأساسية =====================
 BOT_TOKEN = ""
 CHAT_ID = ""
@@ -63,7 +77,6 @@ RECENT_MEMORY_LIMIT = 4
 
 # ===================== تحديد المسارات الحقيقية بدقة =====================
 def _get_real_desktop_dir():
-    # 1. القراءة من سجل ويندوز (يدعم حتى حالات OneDrive Desktop)
     if winreg is not None:
         try:
             with winreg.OpenKey(
@@ -76,7 +89,6 @@ def _get_real_desktop_dir():
                     return os.path.abspath(expanded)
         except Exception:
             pass
-    # 2. عبر Windows Shell API
     try:
         buf = ctypes.create_unicode_buffer(260)
         if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0010, 0, 0, buf) == 0 and buf.value:
@@ -88,12 +100,9 @@ def _get_real_desktop_dir():
 
 
 def _refresh_windows_desktop():
-    """تحديث أيقونات سطح المكتب فورياً ليظهر الملف الجديد دون الحاجة لـ F5."""
     try:
         shell32 = ctypes.windll.shell32
-        # SHCNE_UPDATEDIR = 0x00001000, SHCNF_PATHW = 0x0005
         shell32.SHChangeNotify(0x00001000, 0x0005, DESKTOP_DIR, None)
-        # SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
         shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
     except Exception:
         pass
@@ -108,9 +117,6 @@ QUARANTINE_LOG = os.path.join(QUARANTINE_DIR, "سجل_الحجر.txt")
 WHITELIST_FILE = os.path.join(BASE_DIR, "whitelist.json")
 STATE_DB = os.path.join(BASE_DIR, "manus_state.db")
 
-AUTO_SEND_EXTENSIONS = (".xlsx", ".docx", ".pdf", ".csv", ".txt", ".pptx", ".png", ".jpg", ".jpeg", ".zip")
-
-# دوال ربط مع الواجهة الرسومية
 on_screenshot_ready = None
 on_status_change = None
 
@@ -268,10 +274,6 @@ def ensure_single_instance():
             sys.exit(0)
     except Exception:
         pass
-
-
-def ensure_runtime_helper():
-    pass
 
 
 # ===================== قاعدة البيانات والإعدادات =====================
@@ -466,17 +468,6 @@ def mark_all_running_paused():
         conn.close()
 
 
-def get_db_stats():
-    with db_lock:
-        conn = sqlite3.connect(STATE_DB)
-        msg_count = conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
-        task_count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-        skill_count = conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0]
-        conn.close()
-    size_kb = os.path.getsize(STATE_DB) / 1024.0 if os.path.exists(STATE_DB) else 0.0
-    return msg_count, task_count, skill_count, size_kb
-
-
 # ===================== تيليغرام =====================
 def send_telegram(text, reply_markup=None):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -505,28 +496,6 @@ def send_typing():
         )
     except Exception:
         pass
-
-
-def send_file_telegram(file_path, caption=""):
-    path = os.path.abspath((file_path or "").strip().strip('"').strip("'"))
-    if not os.path.exists(path) or os.path.isdir(path):
-        return {"ok": False, "error": f"الملف غير موجود: {path}"}
-    if not _has_valid_telegram():
-        return {"ok": True, "path": path, "local_only": True}
-    if os.path.getsize(path) > 50 * 1024 * 1024:
-        return {"ok": False, "error": "حجم الملف يتجاوز 50 MB."}
-    try:
-        fname = os.path.basename(path)
-        with open(path, "rb") as f:
-            r = requests.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-                data={"chat_id": CHAT_ID, "caption": caption or f"📎 {fname}"},
-                files={"document": (fname, f)},
-                timeout=120,
-            )
-        return {"ok": r.status_code == 200, "path": path, "status_code": r.status_code}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
 
 
 def download_telegram_file(file_id, suggested_name):
@@ -627,7 +596,6 @@ def resolve_smart_path(path_str, default_location="desktop"):
     if low in FOLDER_ALIASES:
         return os.path.abspath(FOLDER_ALIASES[low])
 
-    # تحويل أي مسار نسبي يبدأ بـ Desktop/ أو سطح المكتب/ إلى المسار الحقيقي
     for prefix in ("desktop\\", "desktop/", "سطح المكتب\\", "سطح المكتب/"):
         if low.startswith(prefix):
             return os.path.abspath(os.path.join(DESKTOP_DIR, raw[len(prefix):]))
@@ -635,7 +603,6 @@ def resolve_smart_path(path_str, default_location="desktop"):
     if os.path.isabs(raw):
         return os.path.abspath(raw)
 
-    # البحث في المجلدات المعروفة إذا كان الملف موجوداً بالفعل
     search_roots = [
         DESKTOP_DIR,
         WORKSPACE_DIR,
@@ -706,9 +673,54 @@ def check_safety(fn_name, fn_args):
     return True, "", ""
 
 
+# ===================== إنشاء ملفات Word و Excel سليمة 100% =====================
+def _write_valid_docx(target_path, content_text):
+    if not DOCX_AVAILABLE:
+        raise RuntimeError("مكتبة python-docx غير متوفرة في الحزمة.")
+    doc = docx.Document()
+    lines = str(content_text or "").splitlines() or [""]
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            p = doc.add_paragraph("")
+        elif idx == 0 and len(line) < 90:
+            p = doc.add_heading(line, level=1)
+        else:
+            p = doc.add_paragraph(line)
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        pPr = p._p.get_or_add_pPr()
+        pPr.append(OxmlElement("w:bidi"))
+    doc.save(target_path)
+
+
+def _write_valid_xlsx(target_path, content_text):
+    if not OPENPYXL_AVAILABLE:
+        raise RuntimeError("مكتبة openpyxl غير متوفرة في الحزمة.")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.views.sheetView[0].rightToLeft = True
+    lines = [ln.strip() for ln in str(content_text or "").splitlines() if ln.strip()]
+    if not lines:
+        ws.append(["البيان", "القيمة"])
+    else:
+        for ln in lines:
+            sep = "\t" if "\t" in ln else ("|" if "|" in ln else ("," if "," in ln else None))
+            cells = [c.strip() for c in ln.split(sep)] if sep else [ln]
+            parsed_row = []
+            for c in cells:
+                if c.startswith("="):
+                    parsed_row.append(c)
+                else:
+                    try:
+                        parsed_row.append(float(c) if "." in c else int(c))
+                    except Exception:
+                        parsed_row.append(c)
+            ws.append(parsed_row)
+    wb.save(target_path)
+
+
 # ===================== الأدوات الحقيقية للتحكم الكامل في الجهاز =====================
 def tool_run_cmd(command, timeout=SHELL_TIMEOUT):
-    """تشغيل أي أمر CMD / PowerShell على جهاز الزبون وإرجاع النتيجة الفعلية."""
     cmd = (command or "").strip()
     if not cmd:
         return {"ok": False, "error": "الأمر فارغ."}
@@ -748,14 +760,12 @@ def tool_run_cmd(command, timeout=SHELL_TIMEOUT):
 
 
 def tool_file_manager(action, path="", content="", location="desktop", open_after=False):
-    """إنشاء وقراءة وكتابة وحذف واستعراض الملفات مع التحقق الفعلي على القرص."""
     act = (action or "").lower().strip()
     loc = (location or "desktop").lower().strip()
     target = resolve_smart_path(path, default_location=loc)
 
     try:
         if act in ("create", "write"):
-            # إذا طلب إنشاء ملف بدون اسم محدد نولّد اسماً نظيفاً
             if not path or os.path.isdir(target):
                 base_dir = target if os.path.isdir(target) else (DESKTOP_DIR if loc == "desktop" else WORKSPACE_DIR)
                 idx = 1
@@ -768,8 +778,14 @@ def tool_file_manager(action, path="", content="", location="desktop", open_afte
                     idx += 1
 
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(content or "")
+            low_t = target.lower()
+            if low_t.endswith(".docx"):
+                _write_valid_docx(target, content)
+            elif low_t.endswith(".xlsx"):
+                _write_valid_xlsx(target, content)
+            else:
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(content or "")
 
             if not os.path.isfile(target):
                 return {"ok": False, "error": f"فشل التحقق من إنشاء الملف في: {target}"}
@@ -886,21 +902,18 @@ def tool_app_control(action, target=""):
         if not raw:
             return {"ok": False, "error": "اسم البرنامج أو المسار فارغ."}
 
-        # 1. مسار موجود مباشرة
         smart = resolve_smart_path(raw, default_location="desktop")
         if os.path.exists(smart):
             os.startfile(smart)
             time.sleep(0.4)
             return {"ok": True, "opened": smart}
 
-        # 2. برنامج في PATH
         exe_path = shutil.which(raw) or shutil.which(raw + ".exe")
         if exe_path:
             os.startfile(exe_path)
             time.sleep(0.4)
             return {"ok": True, "opened": exe_path}
 
-        # 3. بحث ذكي في الأسماء المستعارة وسطوح المكتب وقائمة ابدأ
         raw_low = raw.lower()
         queries = [os.path.splitext(os.path.basename(raw))[0].lower()]
         for alias_k, alias_vals in APP_ALIASES.items():
@@ -948,7 +961,6 @@ def tool_app_control(action, target=""):
             return {"ok": True, "opened": best_path}
         return {"ok": False, "error": f"لم يُعثر على برنامج أو ملف باسم '{raw}'."}
 
-    # التحكم في النوافذ المفتوحة (close / focus / minimize / maximize)
     wins = _enum_windows()
     t = (target or "").lower().strip()
     terms = [t] if t else []
@@ -1043,7 +1055,6 @@ def tool_screen_control(action, target="", text=""):
 
 
 def tool_run_python(code):
-    """تشغيل أي سكربت بايثون داخل محرك البايثون المدمج (بدون حاجة لتثبيت بايثون عند الزبون)."""
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -1064,6 +1075,10 @@ def tool_run_python(code):
         "resolve_smart_path": resolve_smart_path,
         "refresh_desktop": _refresh_windows_desktop,
     }
+    if DOCX_AVAILABLE:
+        sandbox.update({"docx": docx, "Document": docx.Document, "OxmlElement": OxmlElement, "WD_ALIGN_PARAGRAPH": WD_ALIGN_PARAGRAPH})
+    if OPENPYXL_AVAILABLE:
+        sandbox.update({"openpyxl": openpyxl, "Workbook": openpyxl.Workbook})
     if PIL_AVAILABLE:
         sandbox.update({"Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont, "ImageGrab": ImageGrab})
     if GUI_AVAILABLE:
@@ -1100,18 +1115,18 @@ def tool_run_python(code):
     }
 
 
-# ===================== تعريف الأدوات الموحدة (للمحلي والسحابي معاً) =====================
+# ===================== تعريف الأدوات الموحدة =====================
 TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
             "name": "file_manager",
-            "description": "Create, read, write, append, list, mkdir, or delete real files/folders on the PC. Always verifies file creation on disk and refreshes Desktop immediately.",
+            "description": "Create, read, write, append, list, mkdir, or delete real files/folders on the PC. Supports .txt, .docx (valid Word RTL), and .xlsx (valid Excel RTL) natively, verifies on disk, and refreshes Desktop immediately.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "write", "append", "read", "list", "mkdir", "delete", "exists"]},
-                    "path": {"type": "string", "description": "Filename (e.g. 'مفكرة_جديدة.txt') or full path."},
+                    "path": {"type": "string", "description": "Filename (e.g. 'طلب_عطلة.docx' or 'مفكرة.txt') or full path."},
                     "content": {"type": "string", "description": "Text content for create/write/append."},
                     "location": {"type": "string", "enum": ["desktop", "workspace", "downloads", "documents"], "description": "Base folder if path is relative (default: desktop)."},
                     "open_after": {"type": "boolean", "description": "Set true to open the file after creating it."},
@@ -1159,7 +1174,7 @@ TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["screenshot", "set_wallpaper", "type_text", "hotkey"]},
-                    "target": {"type": "string", "description": "Optional caption, image path, or hotkey (e.g. ctrl+s)."},
+                    "target": {"type": "string", "description": "Optional caption, image path, or hotkey."},
                     "text": {"type": "string", "description": "Text to type if action is type_text."},
                 },
                 "required": ["action"],
@@ -1170,7 +1185,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "run_python",
-            "description": "Execute a Python 3 script inside the embedded runtime for complex tasks (Word .docx, Excel .xlsx, ZIP archives, calculations, data processing). Preloaded variables: DESKTOP, WORKSPACE.",
+            "description": "Execute a Python 3 script inside the embedded runtime for advanced Excel formulas (=SUM, =IF), complex Word formatting, ZIP archives, or data processing. Preloaded: DESKTOP, WORKSPACE, Document, Workbook.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1250,14 +1265,14 @@ def _build_system_prompt():
 قواعد صارمة لا يجوز مخالفتها أبداً:
 1. اللغة: تفهم الدارجة الجزائرية والعربية الفصحى بطلاقة، وترد دائماً باللغة العربية الفصحى السلسة والواضحة حصراً. يُمنع منعاً باتاً استخدام أي كلمات روسية أو صينية أو لهجة مصرية.
 2. التنفيذ الحقيقي فقط: إذا طلب المستخدم أي إجراء على الحاسوب (إنشاء مفكرة/ملف، فتح أو غلق برنامج، لقطة شاشة، فحص مواصفات، أمر CMD...)، يجب عليك استدعاء الأداة المناسبة فوراً. يُمنع منعاً باتاً ادّعاء أنك نفذت شيئاً دون استدعاء أداة وتلقي نتيجة ok=true.
-3. لإنشاء ملف نصي أو مفكرة على سطح المكتب: استدعِ الأداة `file_manager` بالقيم `action="create"`, `location="desktop"`, `open_after=true` مع اسم الملف والمحتوى.
-4. لأخذ لقطة شاشة: استدعِ `screen_control` بالقيمة `action="screenshot"`.
-5. لأوامر النظام المتقدمة ومعلومات الجهاز والشبكة: استدعِ `run_cmd` بأمر PowerShell أو CMD مباشر.
-6. لملفات Word (.docx) أو Excel (.xlsx) أو الضغط: استدعِ `run_python` واستخدم المتغير الجاهز `DESKTOP` للحفظ على سطح المكتب.
-7. بعد نجاح الأداة، أبلغ المستخدم باختصار وصدق بما تم فعلياً (مع اسم الملف أو النتيجة الحقيقية)."""
+3. لإنشاء ملف نصي أو مستند Word (.docx): استدعِ `file_manager` بالقيم `action="create"`, `location="desktop"`, `open_after=true` مع الاسم والمحتوى الكامل.
+4. لملفات Excel (.xlsx) التي تحتاج معادلات (=SUM أو =IF): استدعِ `run_python` واستخدم `Workbook` المدمجة مع `ws.views.sheetView[0].rightToLeft = True` واحفظ الملف في `DESKTOP`.
+5. لأخذ لقطة شاشة: استدعِ `screen_control` بالقيمة `action="screenshot"`.
+6. لأوامر النظام ومعلومات الجهاز والشبكة: استدعِ `run_cmd` بأمر PowerShell أو CMD مباشر.
+7. بعد نجاح الأداة، أبلغ المستخدم باختصار وصدق بما تم فعلياً."""
 
 
-# ===================== طبقة الاتصال بالنماذج (محلي + سحابي) =====================
+# ===================== طبقة الاتصال بالنماذج =====================
 def _get_valid_gemini_keys():
     return [k.strip() for k in GEMINI_API_KEYS if k and "ضع_مفتاح" not in k]
 
@@ -1269,11 +1284,9 @@ def _has_foreign_script(text):
 
 
 def _parse_fallback_tool_calls_from_text(text):
-    """استخراج استدعاء الأداة إذا كتبه النموذج داخل النص بدل حقل tool_calls."""
     if not text:
         return []
     calls = []
-    # 1. صيغة <tool_call>{...}</tool_call>
     for block in re.findall(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, flags=re.DOTALL):
         try:
             obj = json.loads(block)
@@ -1288,7 +1301,6 @@ def _parse_fallback_tool_calls_from_text(text):
     if calls:
         return calls
 
-    # 2. صيغة ```python ... ```
     py_blocks = re.findall(r"```(?:python|py)\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if py_blocks:
         code = "\n\n".join(b.strip() for b in py_blocks if b.strip())
@@ -1299,7 +1311,6 @@ def _parse_fallback_tool_calls_from_text(text):
                 "function": {"name": "run_python", "arguments": {"code": code}},
             }]
 
-    # 3. صيغة ```json {"name": ..., "arguments": ...} ```
     for jb in re.findall(r"```json\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
         try:
             obj = json.loads(jb)
@@ -1414,7 +1425,6 @@ def call_ollama_agent(messages):
         if not norm_calls:
             norm_calls = _parse_fallback_tool_calls_from_text(raw_content)
 
-        # تصحيح تلقائي إذا تسربت حروف روسية أو صينية في الرد النهائي
         if not norm_calls and _has_foreign_script(raw_content):
             fix_payload = dict(payload)
             fix_payload["tools"] = []
@@ -1499,7 +1509,7 @@ def call_gemini_cloud(messages):
     return False, last_err
 
 
-# ===================== محرك التنفيذ الموحد (محلي + سحابي) =====================
+# ===================== محرك التنفيذ الموحد =====================
 def _needs_real_tool_execution(reply_text, goal, exec_count):
     if exec_count > 0:
         return False

@@ -5,35 +5,23 @@ import re
 import json
 import time
 import uuid
+import math
+import random
 import base64
 import ctypes
 import shutil
+import zipfile
 import difflib
 import sqlite3
+import pathlib
 import tempfile
+import traceback
 import subprocess
 import threading
 from datetime import datetime
 import requests
 import psutil
-# جسر تحديث الواجهة لمرة واحدة (من 1.0 إلى 1.1)
-try:
-    _base = os.path.dirname(os.path.abspath(__file__))
-    _gui_path = os.path.join(_base, "manus_gui.py")
-    if os.path.exists(_gui_path):
-        with open(_gui_path, "r", encoding="utf-8") as _f:
-            _old_gui = _f.read()
-        if 'CURRENT_VERSION = "1.0"' in _old_gui:
-            _r = requests.get("https://raw.githubusercontent.com/jamilmirr13/ghtmares-updates/main/manus_gui.py", timeout=20)
-            if _r.status_code == 200 and 'CURRENT_VERSION = "1.1"' in _r.text:
-                with open(_gui_path, "w", encoding="utf-8") as _f:
-                    _f.write(_r.text)
-                _exe = os.path.join(_base, "NightmaresAgent.exe")
-                if os.path.exists(_exe):
-                    subprocess.Popen([_exe])
-                    os._exit(0)
-except Exception:
-    pass
+
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageGrab
     PIL_AVAILABLE = True
@@ -53,10 +41,10 @@ except ImportError:
 BOT_TOKEN = ""
 CHAT_ID = ""
 
-# الوضع الافتراضي للعقل: "gemini" (السحابي) أو "ollama" (المحلي) — التبديل يدوي فقط
-DEFAULT_PROVIDER = "gemini"
+# الوضع الافتراضي للعقل: "ollama" (المحلي) أو "gemini" (السحابي)
+DEFAULT_PROVIDER = "ollama"
 
-# وضع التنفيذ الافتراضي: "direct" (مباشر) أو "silent" (سيلونس في الخلفية)
+# وضع التنفيذ الافتراضي: "direct" (مباشر) أو "silent" (في الخلفية)
 DEFAULT_EXEC_MODE = "direct"
 
 # إعدادات Ollama المحلي
@@ -66,14 +54,13 @@ OLLAMA_MODEL = "qwen3:8b"
 # إعدادات Gemini API
 GEMINI_API_KEYS = [
     "",
-    # "ضع_مفتاح_GEMINI_احتياطي_اختياري_هنا",
 ]
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 # حدود المحرك المستقل
 MAX_TASK_STEPS = 40
 MAX_LOCAL_RETRIES = 4
-MAX_PROMISE_NUDGES = 2
+MAX_PROMISE_NUDGES = 3
 SHELL_TIMEOUT = 180
 OLLAMA_TIMEOUT = 360
 RECENT_MEMORY_LIMIT = 3
@@ -101,12 +88,15 @@ RUNTIME_HELPER_FILE = os.path.join(BASE_DIR, "_manus_runtime.py")
 
 AUTO_SEND_EXTENSIONS = (".xlsx", ".docx", ".pdf", ".csv", ".txt", ".pptx", ".png", ".jpg", ".jpeg", ".zip")
 
+# دالة ربط لعرض الصور ولقطات الشاشة مباشرة داخل واجهة التطبيق
+on_screenshot_ready = None
+
 DEFAULT_WHITELIST = [
     "msedge.exe", "chrome.exe", "firefox.exe", "svchost.exe", "searchhost.exe",
     "searchapp.exe", "wermgr.exe", "python.exe", "pythonw.exe", "smartscreen.exe",
     "msedgewebview2.exe", "explorer.exe", "msmpeng.exe", "backgroundtaskhost.exe",
     "onedrive.exe", "ollama.exe", "ollama app.exe", "llama-server.exe",
-    "maintenanceservice.exe",
+    "maintenanceservice.exe", "nightmaresagent.exe",
 ]
 
 APP_ALIASES = {
@@ -116,6 +106,17 @@ APP_ALIASES = {
     "مفكرة": ["notepad"], "المفكرة": ["notepad"], "notepad": ["notepad"],
     "وورد": ["winword", "word"], "اكسل": ["excel"], "إكسل": ["excel"],
     "مستكشف": ["explorer"], "موجه": ["cmd", "powershell", "windowsterminal"],
+}
+
+FOLDER_ALIASES = {
+    "workspace": WORKSPACE_DIR, "workspaces": WORKSPACE_DIR, "مجلد العمل": WORKSPACE_DIR, "العمل": WORKSPACE_DIR,
+    "desktop": DESKTOP_DIR, "سطح المكتب": DESKTOP_DIR, "المكتب": DESKTOP_DIR,
+    "inbox": INBOX_DIR, "ملفات تيليغرام": INBOX_DIR, "ملفات_تيليغرام": INBOX_DIR, "تيليغرام": INBOX_DIR,
+    "downloads": os.path.join(os.path.expanduser("~"), "Downloads"),
+    "التنزيلات": os.path.join(os.path.expanduser("~"), "Downloads"),
+    "documents": os.path.join(os.path.expanduser("~"), "Documents"),
+    "المستندات": os.path.join(os.path.expanduser("~"), "Documents"),
+    "manus": BASE_DIR, "manusagent": BASE_DIR,
 }
 
 DANGEROUS_SHELL_RULES = [
@@ -149,20 +150,22 @@ PROMISE_REGEX = re.compile(
     re.IGNORECASE,
 )
 ACTION_GOAL_REGEX = re.compile(
-    r"(افتح|فتح|دير|اصنع|انشئ|أنشئ|احذف|حذف|امسح|اغلق|غلق|سكر|صغر|كبر|صور|لقطة|سكرين|افحص|فحص|"
+    r"(افتح|فتح|دير|اصنع|انشئ|أنشئ|احذف|حذف|امسح|اغلق|أغلق|غلق|سكر|صغر|كبر|صور|لقطة|سكرين|افحص|فحص|"
     r"ابعث|ارسل|أرسل|شغل|شغّل|تشغيل|اطفئ|اكتب|عدل|عدّل|صلح|مستند|اكسل|إكسل|وورد|تقرير|اضغط|رتب|نظم|"
     r"خلفية|مواصفات|تحقق|غير|غيّر|حط|لعبة|برنامج|اعرض|محتوى|محتويات|وش كاين|ماذا يوجد|داخله|"
     r"excel|word|notepad|zip|pdf|ملف|مجلد|طقس|الطقس|workspace)",
     re.IGNORECASE,
 )
 FALSE_DONE_REGEX = re.compile(
-    r"(تم\s+تنفيذ|صاوبتلك|درتهولك|فتحتهولك|بعثتهملك|تلقاه\s+واجد|راهي\s+كملت|فتحتلك|تم\s+إنشاء|تم\s+حذف|تم\s+تشغيل|تم\s+تغيير)",
+    r"(تم\s+تنفيذ|صاوبتلك|درتهولك|فتحتهولك|بعثتهملك|تلقاه\s+واجد|راهي\s+كملت|فتحتلك|"
+    r"تم\s+إنشاء|تم\s+حذف|تم\s+تشغيل|تم\s+تغيير|تم\s+إغلاق|تم\s+غلق|تم\s+تسكير|تم\s+إيقاف|تم\s+فتح|تم\s+إرسال|تم\s+التقاط)",
     re.IGNORECASE,
 )
 
 db_lock = threading.Lock()
 state_lock = threading.Lock()
 api_key_lock = threading.Lock()
+exec_cwd_lock = threading.Lock()
 task_cancel_event = threading.Event()
 _instance_mutex = None
 
@@ -175,26 +178,182 @@ fts5_enabled = False
 current_task_thread = None
 
 
+class _CodeActAskUser(BaseException):
+    def __init__(self, question):
+        super().__init__(str(question))
+        self.question = str(question)
+
+
+class _ThreadLocalStream:
+    """توجيه مخرجات print داخل خيط التنفيذ فقط دون التأثير على واجهة التطبيق."""
+    def __init__(self, orig_stream):
+        self._orig = orig_stream
+        self._local = threading.local()
+
+    def set_buffer(self, buf):
+        self._local.buf = buf
+
+    def write(self, data):
+        buf = getattr(self._local, "buf", None)
+        if buf is not None:
+            return buf.write(data)
+        if self._orig:
+            return self._orig.write(data)
+        return len(data)
+
+    def flush(self):
+        buf = getattr(self._local, "buf", None)
+        if buf is not None:
+            return buf.flush()
+        if self._orig:
+            return self._orig.flush()
+
+
+_stdout_router = _ThreadLocalStream(sys.stdout)
+_stderr_router = _ThreadLocalStream(sys.stderr)
+sys.stdout = _stdout_router
+sys.stderr = _stderr_router
+
+
+def _has_valid_telegram():
+    return bool(
+        BOT_TOKEN
+        and "ضع_توكن" not in BOT_TOKEN
+        and CHAT_ID
+        and "ضع_رقم" not in str(CHAT_ID)
+    )
+
+
+def _emit_screenshot_to_gui(photo_path, caption=""):
+    if callable(on_screenshot_ready) and photo_path and os.path.exists(photo_path):
+        try:
+            on_screenshot_ready(photo_path, caption)
+        except Exception:
+            pass
+
+
 def ensure_single_instance():
     global _instance_mutex
     try:
         kernel32 = ctypes.windll.kernel32
         _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\ManusAgentSingleInstanceMutex")
         if kernel32.GetLastError() == 183:
-            print("⚠️ توجد نسخة أخرى من ManusAgent قيد التشغيل حالياً.")
             sys.exit(0)
     except Exception:
         pass
 
 
-# ===================== توليد صورة معاينة صامتة (بدون فتح أي نافذة) =====================
+def ensure_runtime_helper():
+    # نحتفظ بالملف للتوافق فقط بينما التنفيذ الفعلي يتم مباشرة داخل المحرك
+    pass
+
+
+# ===================== دوال المساعد المدمجة لـ CodeAct =====================
+def _rt_resolve_smart_path(path_str):
+    raw = str(path_str or "").strip().strip('"').strip("'")
+    if not raw:
+        return ""
+    low = raw.lower()
+
+    if low in FOLDER_ALIASES and os.path.exists(FOLDER_ALIASES[low]):
+        return os.path.abspath(FOLDER_ALIASES[low])
+    for alias_k, alias_path in FOLDER_ALIASES.items():
+        if difflib.SequenceMatcher(None, low, alias_k).ratio() >= 0.80 and os.path.exists(alias_path):
+            return os.path.abspath(alias_path)
+
+    if os.path.isabs(raw) and os.path.exists(raw):
+        return os.path.abspath(raw)
+
+    search_roots = [
+        WORKSPACE_DIR,
+        DESKTOP_DIR,
+        INBOX_DIR,
+        BASE_DIR,
+        os.path.join(os.path.expanduser("~"), "Downloads"),
+        os.path.join(os.path.expanduser("~"), "Documents"),
+    ]
+    for base in search_roots:
+        if not base or not os.path.isdir(base):
+            continue
+        cand = os.path.join(base, raw)
+        if os.path.exists(cand):
+            return os.path.abspath(cand)
+
+    q_clean = "".join(ch for ch in os.path.splitext(os.path.basename(low))[0] if ch.isalnum())
+    if not q_clean:
+        return ""
+    best_path, best_score = "", 0.0
+    for base in search_roots:
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            for entry in os.listdir(base):
+                if entry.lower() == "desktop.ini":
+                    continue
+                e_clean = "".join(ch for ch in os.path.splitext(entry.lower())[0] if ch.isalnum())
+                if not e_clean:
+                    continue
+                ratio = difflib.SequenceMatcher(None, q_clean, e_clean).ratio()
+                if len(q_clean) >= 3 and (q_clean in e_clean or e_clean in q_clean):
+                    score = 0.85 + (0.14 * ratio)
+                else:
+                    score = ratio
+                if score > best_score:
+                    best_score, best_path = score, os.path.join(base, entry)
+        except Exception:
+            pass
+    return os.path.abspath(best_path) if (best_path and best_score >= 0.65) else ""
+
+
+def _rt_set_rtl(paragraph):
+    from docx.oxml import OxmlElement
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    pPr = paragraph._p.get_or_add_pPr()
+    bidi = OxmlElement("w:bidi")
+    pPr.append(bidi)
+    return paragraph
+
+
+def _rt_set_wallpaper(image_path):
+    if get_exec_mode() == "silent":
+        print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع تغيير خلفية الشاشة.")
+        return False
+    if not PIL_AVAILABLE:
+        print("WALLPAPER_ERROR: مكتبة Pillow غير متوفرة.")
+        return False
+    resolved = _rt_resolve_smart_path(image_path)
+    if not resolved or not os.path.exists(resolved) or os.path.isdir(resolved):
+        print(f"WALLPAPER_ERROR: الصورة غير موجودة -> {image_path}")
+        return False
+    out_path = os.path.join(WORKSPACE_DIR, "current_wallpaper.jpg")
+    Image.open(resolved).convert("RGB").save(out_path, "JPEG", quality=95)
+    ok = ctypes.windll.user32.SystemParametersInfoW(20, 0, os.path.abspath(out_path), 3)
+    print(f"WALLPAPER_{'OK' if ok else 'FAIL'}: {out_path}")
+    return bool(ok)
+
+
+def _rt_list_folder(target="workspace"):
+    resolved = _rt_resolve_smart_path(target)
+    if not resolved or not os.path.isdir(resolved):
+        print(f"LIST_ERROR: المجلد غير موجود -> {target}")
+        return []
+    entries = sorted(os.listdir(resolved))
+    details = []
+    for name in entries[:40]:
+        full = os.path.join(resolved, name)
+        tag = "[مجلد]" if os.path.isdir(full) else f"{round(os.path.getsize(full) / 1024.0, 1)} KB"
+        details.append(f"{name} ({tag})")
+    print(f"FOLDER_PATH: {resolved}\nITEMS_COUNT: {len(entries)}\nITEMS: {details}")
+    return entries
+
+
 def _render_virtual_preview_bytes(resolved_path):
     if not PIL_AVAILABLE:
         return None, "Pillow غير مثبتة."
     if not resolved_path or not os.path.exists(resolved_path):
         return None, f"المسار غير موجود: {resolved_path}"
 
-    # إذا كان الملف أصلاً صورة، نحوله مباشرة إلى JPEG ونرسله بصمت
     if os.path.isfile(resolved_path) and resolved_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
         img = Image.open(resolved_path).convert("RGB")
         buf = io.BytesIO()
@@ -251,13 +410,11 @@ def _render_virtual_preview_bytes(resolved_path):
             except Exception:
                 pass
 
-    width = 960
-    line_h = 26
+    width, line_h = 960, 26
     height = max(260, 110 + len(lines) * line_h + 25)
     img = Image.new("RGB", (width, height), color=(24, 26, 36))
     draw = ImageDraw.Draw(img)
 
-    # شريط علوي
     draw.rectangle([0, 0, width, 86], fill=(38, 42, 58))
     draw.text((22, 16), header, fill=(130, 210, 255), font=font_title)
     draw.text((22, 48), sub_header[:110], fill=(200, 205, 220), font=font_body)
@@ -275,285 +432,96 @@ def _render_virtual_preview_bytes(resolved_path):
     return buf.getvalue(), "VIRTUAL_PREVIEW_OK"
 
 
-# ===================== ملف الدوال الجاهزة لـ CodeAct المحلي =====================
-RUNTIME_HELPER_CODE = r'''import os
-import sys
-import io
-import json
-import time
-import base64
-import ctypes
-import shutil
-import difflib
-import subprocess
-from datetime import datetime
-import requests
-import psutil
+def _rt_screenshot(caption=""):
+    if not PIL_AVAILABLE:
+        print("SCREENSHOT_ERROR: مكتبة Pillow غير متوفرة.")
+        return False
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    os.makedirs(WORKSPACE_DIR, exist_ok=True)
+    img = ImageGrab.grab(all_screens=True).convert("RGB")
+    saved_path = os.path.join(WORKSPACE_DIR, f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+    img.save(saved_path, format="JPEG", quality=88)
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+    cap = caption or f"📸 لقطة شاشة ({datetime.now().strftime('%H:%M:%S')})"
+    _emit_screenshot_to_gui(saved_path, cap)
 
-BOT_TOKEN = os.environ.get("MANUS_BOT_TOKEN", "")
-CHAT_ID = os.environ.get("MANUS_CHAT_ID", "")
-WORKSPACE = os.environ.get("MANUS_WORKSPACE", os.getcwd())
-DESKTOP = os.environ.get("MANUS_DESKTOP", os.path.join(os.path.expanduser("~"), "Desktop"))
-INBOX = os.environ.get("MANUS_INBOX", WORKSPACE)
-SENT_LOG = os.environ.get("MANUS_SENT_LOG", "")
-ASK_FILE = os.environ.get("MANUS_ASK_FILE", "")
-EXEC_MODE = os.environ.get("MANUS_EXEC_MODE", "direct")
-
-APP_ALIASES = {
-    "ايدج": ["msedge", "edge"], "إيدج": ["msedge", "edge"], "edge": ["msedge", "edge"],
-    "كروم": ["chrome"], "chrome": ["chrome"], "فايرفوكس": ["firefox"],
-    "متصفح": ["msedge", "chrome", "firefox"], "تيليغرام": ["telegram"],
-    "مفكرة": ["notepad"], "المفكرة": ["notepad"], "notepad": ["notepad"],
-    "وورد": ["winword", "word"], "اكسل": ["excel"], "إكسل": ["excel"],
-    "مستكشف": ["explorer"], "موجه": ["cmd", "powershell", "windowsterminal"],
-}
-
-FOLDER_ALIASES = {
-    "workspace": WORKSPACE, "workspaces": WORKSPACE, "مجلد العمل": WORKSPACE, "العمل": WORKSPACE,
-    "desktop": DESKTOP, "سطح المكتب": DESKTOP, "المكتب": DESKTOP,
-    "inbox": INBOX, "ملفات تيليغرام": INBOX, "ملفات_تيليغرام": INBOX, "تيليغرام": INBOX,
-    "downloads": os.path.join(os.path.expanduser("~"), "Downloads"),
-    "التنزيلات": os.path.join(os.path.expanduser("~"), "Downloads"),
-    "documents": os.path.join(os.path.expanduser("~"), "Documents"),
-    "المستندات": os.path.join(os.path.expanduser("~"), "Documents"),
-    "manus": os.path.dirname(WORKSPACE), "manusagent": os.path.dirname(WORKSPACE),
-}
-
-
-def resolve_smart_path(path_str):
-    raw = str(path_str or "").strip().strip('"').strip("'")
-    if not raw:
-        return ""
-    low = raw.lower()
-
-    if low in FOLDER_ALIASES and os.path.exists(FOLDER_ALIASES[low]):
-        return os.path.abspath(FOLDER_ALIASES[low])
-    for alias_k, alias_path in FOLDER_ALIASES.items():
-        if difflib.SequenceMatcher(None, low, alias_k).ratio() >= 0.80 and os.path.exists(alias_path):
-            return os.path.abspath(alias_path)
-
-    if os.path.isabs(raw) and os.path.exists(raw):
-        return os.path.abspath(raw)
-
-    search_roots = [
-        WORKSPACE,
-        DESKTOP,
-        INBOX,
-        os.path.dirname(WORKSPACE),
-        os.path.join(os.path.expanduser("~"), "Downloads"),
-        os.path.join(os.path.expanduser("~"), "Documents"),
-    ]
-    for base in search_roots:
-        if not base or not os.path.isdir(base):
-            continue
-        cand = os.path.join(base, raw)
-        if os.path.exists(cand):
-            return os.path.abspath(cand)
-
-    q_clean = "".join(ch for ch in os.path.splitext(os.path.basename(low))[0] if ch.isalnum())
-    if not q_clean:
-        return ""
-    best_path, best_score = "", 0.0
-    for base in search_roots:
-        if not base or not os.path.isdir(base):
-            continue
+    if _has_valid_telegram():
         try:
-            for entry in os.listdir(base):
-                if entry.lower() == "desktop.ini":
-                    continue
-                e_clean = "".join(ch for ch in os.path.splitext(entry.lower())[0] if ch.isalnum())
-                if not e_clean:
-                    continue
-                ratio = difflib.SequenceMatcher(None, q_clean, e_clean).ratio()
-                if len(q_clean) >= 3 and (q_clean in e_clean or e_clean in q_clean):
-                    score = 0.85 + (0.14 * ratio)
-                else:
-                    score = ratio
-                if score > best_score:
-                    best_score, best_path = score, os.path.join(base, entry)
+            with open(saved_path, "rb") as f:
+                requests.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                    data={"chat_id": CHAT_ID, "caption": cap},
+                    files={"photo": (os.path.basename(saved_path), f, "image/jpeg")},
+                    timeout=25,
+                )
         except Exception:
             pass
-    return os.path.abspath(best_path) if (best_path and best_score >= 0.65) else ""
+
+    print(f"SCREENSHOT_OK: {saved_path}")
+    return True
 
 
-def _resolve_path(path_str):
-    raw = str(path_str or "").strip().strip('"').strip("'")
-    if not raw:
-        return ""
-    low = raw.lower()
-    if low in FOLDER_ALIASES and os.path.exists(FOLDER_ALIASES[low]):
-        return os.path.abspath(FOLDER_ALIASES[low])
-    if os.path.isabs(raw) and os.path.exists(raw):
-        return os.path.abspath(raw)
-    for base in (DESKTOP, WORKSPACE, INBOX):
-        cand = os.path.join(base, raw)
-        if os.path.exists(cand):
-            return os.path.abspath(cand)
-    return os.path.abspath(raw)
-
-
-def set_rtl(paragraph):
-    from docx.oxml import OxmlElement
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-    paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    pPr = paragraph._p.get_or_add_pPr()
-    bidi = OxmlElement("w:bidi")
-    pPr.append(bidi)
-    return paragraph
-
-
-def set_wallpaper(image_path):
-    if EXEC_MODE == "silent":
-        print("SILENT_BLOCKED: الوضع الصامت (سيلونس) مفعّل، ممنوع تغيير خلفية الشاشة.")
-        return False
-    from PIL import Image
-    resolved = resolve_smart_path(image_path) or _resolve_path(image_path)
-    if not resolved or not os.path.exists(resolved) or os.path.isdir(resolved):
-        print(f"WALLPAPER_ERROR: file not found -> {image_path}")
-        return False
-    out_path = os.path.join(WORKSPACE, "current_wallpaper.jpg")
-    Image.open(resolved).convert("RGB").save(out_path, "JPEG", quality=95)
-    ok = ctypes.windll.user32.SystemParametersInfoW(20, 0, os.path.abspath(out_path), 3)
-    print(f"WALLPAPER_{'OK' if ok else 'FAIL'}: {out_path}")
-    return bool(ok)
-
-
-def list_folder(target="workspace"):
-    resolved = resolve_smart_path(target)
-    if not resolved or not os.path.isdir(resolved):
-        print(f"LIST_ERROR: المجلد غير موجود -> {target}")
-        return []
-    entries = sorted(os.listdir(resolved))
-    details = []
-    for name in entries[:40]:
-        full = os.path.join(resolved, name)
-        tag = "[مجلد]" if os.path.isdir(full) else f"{round(os.path.getsize(full) / 1024.0, 1)} KB"
-        details.append(f"{name} ({tag})")
-    print(f"FOLDER_PATH: {resolved}\nITEMS_COUNT: {len(entries)}\nITEMS: {details}")
-    return entries
-
-
-def _send_silent_virtual_preview(resolved):
-    from PIL import Image, ImageDraw, ImageFont
-    if os.path.isfile(resolved) and resolved.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
-        img = Image.open(resolved).convert("RGB")
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=88)
-        img_bytes = buf.getvalue()
-    else:
-        lines = []
-        if os.path.isdir(resolved):
-            entries = sorted(os.listdir(resolved), key=lambda x: (not os.path.isdir(os.path.join(resolved, x)), x.lower()))
-            header = f"FOLDER PREVIEW (SILENT)  |  Items: {len(entries)}"
-            sub_header = resolved
-            if not entries:
-                lines.append("(Empty Folder)")
-            else:
-                for name in entries[:32]:
-                    full = os.path.join(resolved, name)
-                    if os.path.isdir(full):
-                        lines.append(f"[DIR]   {name}")
-                    else:
-                        sz = os.path.getsize(full)
-                        sz_str = f"{sz / (1024*1024):.1f} MB" if sz >= 1024 * 1024 else f"{sz / 1024.0:.1f} KB"
-                        lines.append(f"[FILE]  {name}   ({sz_str})")
-        else:
-            sz = os.path.getsize(resolved)
-            sz_str = f"{sz / (1024*1024):.1f} MB" if sz >= 1024 * 1024 else f"{sz / 1024.0:.1f} KB"
-            header = f"FILE PREVIEW (SILENT)  |  Size: {sz_str}"
-            sub_header = resolved
-            if resolved.lower().endswith((".txt", ".py", ".json", ".csv", ".log", ".md", ".ini", ".bat", ".vbs")):
-                with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-                    lines = [ln[:95] for ln in f.read(3000).splitlines()[:30]] or ["(Empty File)"]
-            else:
-                mtime = datetime.fromtimestamp(os.path.getmtime(resolved)).strftime("%Y-%m-%d %H:%M:%S")
-                lines = [f"Name: {os.path.basename(resolved)}", f"Size: {sz_str}", f"Modified: {mtime}"]
-
-        font_title = ImageFont.load_default()
-        font_body = ImageFont.load_default()
-        for fpath in (r"C:\Windows\Fonts\tahoma.ttf", r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"):
-            if os.path.exists(fpath):
-                try:
-                    font_title = ImageFont.truetype(fpath, 18)
-                    font_body = ImageFont.truetype(fpath, 15)
-                    break
-                except Exception:
-                    pass
-        width, line_h = 960, 26
-        height = max(260, 110 + len(lines) * line_h + 25)
-        img = Image.new("RGB", (width, height), color=(24, 26, 36))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([0, 0, width, 86], fill=(38, 42, 58))
-        draw.text((22, 16), header, fill=(130, 210, 255), font=font_title)
-        draw.text((22, 48), sub_header[:110], fill=(200, 205, 220), font=font_body)
-        y = 104
-        for idx, ln in enumerate(lines):
-            if idx % 2 == 1:
-                draw.rectangle([16, y - 3, width - 16, y + line_h - 4], fill=(30, 33, 46))
-            color = (255, 210, 120) if ln.startswith("[DIR]") else (230, 235, 245)
-            draw.text((26, y), ln[:115], fill=color, font=font_body)
-            y += line_h
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=90)
-        img_bytes = buf.getvalue()
-
-    r = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data={"chat_id": CHAT_ID, "caption": f"🔇 معاينة صامتة: {os.path.basename(resolved)}"},
-        files={"photo": ("preview.jpg", io.BytesIO(img_bytes), "image/jpeg")},
-        timeout=25,
-    )
-    ok = (r.status_code == 200)
-    print(f"SILENT_PREVIEW_{'OK' if ok else 'FAIL'}: {resolved}")
-    return ok
-
-
-def show_and_screenshot(target):
-    resolved = resolve_smart_path(target)
+def _rt_show_and_screenshot(target):
+    resolved = _rt_resolve_smart_path(target)
     if not resolved or not os.path.exists(resolved):
         print(f"SHOW_ERROR: لم يُوجد ملف أو مجلد يطابق '{target}'")
         return False
 
-    # في الوضع الصامت: نصوّر المحتوى افتراضياً في الخلفية بدون فتح أي نافذة على الشاشة
-    if EXEC_MODE == "silent":
-        _send_silent_virtual_preview(resolved)
+    if get_exec_mode() == "silent":
+        img_bytes, status = _render_virtual_preview_bytes(resolved)
+        if img_bytes:
+            os.makedirs(WORKSPACE_DIR, exist_ok=True)
+            saved_path = os.path.join(WORKSPACE_DIR, f"preview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+            with open(saved_path, "wb") as f:
+                f.write(img_bytes)
+            cap = f"🔇 معاينة صامتة: {os.path.basename(resolved)}"
+            _emit_screenshot_to_gui(saved_path, cap)
+            if _has_valid_telegram():
+                try:
+                    with open(saved_path, "rb") as f:
+                        requests.post(
+                            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                            data={"chat_id": CHAT_ID, "caption": cap},
+                            files={"photo": (os.path.basename(saved_path), f, "image/jpeg")},
+                            timeout=25,
+                        )
+                except Exception:
+                    pass
+            print(f"SILENT_PREVIEW_OK: {saved_path}")
         if os.path.isdir(resolved):
-            list_folder(resolved)
+            _rt_list_folder(resolved)
         return True
 
     os.startfile(resolved)
     is_dir = os.path.isdir(resolved)
     time.sleep(1.8 if is_dir else 2.5)
     base_name = os.path.basename(resolved)
-    focused = win("focus", base_name)
+    focused = _rt_win("focus", base_name)
     if not focused and is_dir:
-        win("focus", "explorer")
+        _rt_win("focus", "explorer")
     time.sleep(0.5)
-    screenshot(caption=f"📸 {base_name}")
+    _rt_screenshot(caption=f"📸 {base_name}")
     if is_dir:
-        list_folder(resolved)
+        _rt_list_folder(resolved)
     else:
         print(f"SHOW_OK: {resolved}")
     return True
 
 
-def open_file(path_or_app):
-    if EXEC_MODE == "silent":
-        print("SILENT_BLOCKED: الوضع الصامت (سيلونس) مفعّل، ممنوع فتح برامج أو نوافذ على الشاشة. استعمل list_folder أو show_and_screenshot للمعاينة الصامتة.")
+def _rt_open_file(path_or_app):
+    if get_exec_mode() == "silent":
+        print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع فتح برامج أو نوافذ على الشاشة.")
         return False
 
     raw = str(path_or_app or "").strip().strip('"').strip("'")
     if not raw:
-        print("OPEN_ERROR: empty target")
+        print("OPEN_ERROR: اسم البرنامج أو المسار فارغ.")
         return False
 
-    resolved = _resolve_path(raw)
+    resolved = _rt_resolve_smart_path(raw)
     if resolved and os.path.exists(resolved):
         os.startfile(resolved)
         time.sleep(0.5)
@@ -576,10 +544,10 @@ def open_file(path_or_app):
     clean_queries = [q for q in clean_queries if q]
 
     search_dirs = [
-        DESKTOP,
+        DESKTOP_DIR,
         os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
-        WORKSPACE,
-        INBOX,
+        WORKSPACE_DIR,
+        INBOX_DIR,
         os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
         os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
     ]
@@ -594,7 +562,7 @@ def open_file(path_or_app):
                 if fname.lower() == "desktop.ini":
                     continue
                 full = os.path.join(root, fname)
-                if sdir == DESKTOP:
+                if sdir == DESKTOP_DIR:
                     desktop_items.append(fname)
                 base = os.path.splitext(fname)[0].lower()
                 base_clean = "".join(ch for ch in base if ch.isalnum())
@@ -610,7 +578,7 @@ def open_file(path_or_app):
                         score += 0.01
                     if score > best_score:
                         best_score, best_path = score, full
-            if sdir in (DESKTOP, WORKSPACE, INBOX):
+            if sdir in (DESKTOP_DIR, WORKSPACE_DIR, INBOX_DIR):
                 break
 
     if best_path and best_score >= 0.55:
@@ -619,23 +587,16 @@ def open_file(path_or_app):
         print(f"OPENED_OK: {best_path}")
         return True
 
-    smart = resolve_smart_path(raw)
-    if smart and os.path.exists(smart):
-        os.startfile(smart)
-        time.sleep(0.5)
-        print(f"OPENED_OK: {smart}")
-        return True
-
     print(f"OPEN_ERROR: لم يُوجد برنامج أو ملف يطابق '{raw}'. ملفات سطح المكتب: {desktop_items[:15]}")
     return False
 
 
-def shell(command, timeout=120):
+def _rt_shell(command, timeout=120):
     ps = (
         "[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n"
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
         "$OutputEncoding = [System.Text.Encoding]::UTF8\n"
-        f"Set-Location -LiteralPath '{WORKSPACE}'\n"
+        f"Set-Location -LiteralPath '{WORKSPACE_DIR}'\n"
         f"{command}\n"
     )
     encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
@@ -644,69 +605,46 @@ def shell(command, timeout=120):
         capture_output=True, text=True, timeout=int(timeout),
         encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    return (res.returncode == 0), (res.stdout or "").strip(), (res.stderr or "").strip()
+    out = (res.stdout or "").strip()
+    err = (res.stderr or "").strip()
+    if out:
+        print(out)
+    if err and res.returncode != 0:
+        print(f"SHELL_ERR: {err}")
+    return (res.returncode == 0), out, err
 
 
-def send_file(path, caption=""):
-    resolved = resolve_smart_path(path) or _resolve_path(path)
-    if not resolved or not os.path.exists(resolved) or os.path.isdir(resolved):
-        print(f"SEND_FILE_ERROR: file not found -> {path}")
-        return False
-    fname = os.path.basename(resolved)
-    with open(resolved, "rb") as f:
-        r = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-            data={"chat_id": CHAT_ID, "caption": caption or f"📎 {fname}"},
-            files={"document": (fname, f)},
-            timeout=120,
-        )
-    ok = (r.status_code == 200)
-    if ok and SENT_LOG:
-        with open(SENT_LOG, "a", encoding="utf-8") as lf:
-            lf.write(resolved + "\n")
-    print(f"SENT_FILE_{'OK' if ok else 'FAIL'}: {resolved}")
-    return ok
+def _rt_make_send_file(explicit_sent_list):
+    def send_file(path, caption=""):
+        resolved = _rt_resolve_smart_path(path)
+        if not resolved or not os.path.exists(resolved) or os.path.isdir(resolved):
+            print(f"SEND_FILE_ERROR: الملف غير موجود -> {path}")
+            return False
+        explicit_sent_list.append(resolved)
+        if resolved.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+            _emit_screenshot_to_gui(resolved, caption or os.path.basename(resolved))
+        if _has_valid_telegram():
+            r = send_file_telegram(resolved, caption=caption)
+            ok = r.get("ok", False)
+            print(f"SENT_FILE_{'OK' if ok else 'FAIL'}: {resolved}")
+            return ok
+        print(f"FILE_READY_OK: {resolved}")
+        return True
+    return send_file
 
 
-def screenshot(caption=""):
-    from PIL import ImageGrab
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        pass
-    img = ImageGrab.grab(all_screens=True).convert("RGB")
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    r = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data={"chat_id": CHAT_ID, "caption": caption or "📸 لقطة شاشة"},
-        files={"photo": ("screen.jpg", io.BytesIO(buf.getvalue()), "image/jpeg")},
-        timeout=25,
-    )
-    ok = (r.status_code == 200)
-    print(f"SCREENSHOT_{'OK' if ok else 'FAIL'}")
-    return ok
-
-
-def notify(message):
-    requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": f"⚙️ {message}"},
-        timeout=15,
-    )
+def _rt_notify(message):
+    send_telegram(f"⚙️ {message}")
     return True
 
 
-def ask_user(question):
-    if ASK_FILE:
-        with open(ASK_FILE, "w", encoding="utf-8") as f:
-            f.write(str(question))
-    sys.exit(42)
+def _rt_ask_user(question):
+    raise _CodeActAskUser(question)
 
 
-def win(action, target=""):
+def _rt_win(action, target=""):
     act = (action or "").lower().strip()
-    if EXEC_MODE == "silent" and act not in ("list", "list_windows"):
+    if get_exec_mode() == "silent" and act not in ("list", "list_windows"):
         print(f"SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع تعديل أو إغلاق النوافذ ({act}).")
         return False
 
@@ -766,35 +704,34 @@ def win(action, target=""):
     return True
 
 
-def type_text(text, press_enter=False):
-    if EXEC_MODE == "silent":
+def _rt_type_text(text, press_enter=False):
+    if get_exec_mode() == "silent":
         print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع الكتابة على لوحة المفاتيح.")
         return False
-    import pyautogui
-    import pyperclip
+    if not GUI_AVAILABLE:
+        print("GUI_ERROR: pyautogui غير متوفرة.")
+        return False
     pyperclip.copy(str(text))
     pyautogui.hotkey("ctrl", "v")
     if press_enter:
         pyautogui.press("enter")
+    print("TYPE_OK")
     return True
 
 
-def hotkey(*keys):
-    if EXEC_MODE == "silent":
+def _rt_hotkey(*keys):
+    if get_exec_mode() == "silent":
         print("SILENT_BLOCKED: الوضع الصامت مفعّل، ممنوع إرسال اختصارات لوحة المفاتيح.")
         return False
-    import pyautogui
+    if not GUI_AVAILABLE:
+        print("GUI_ERROR: pyautogui غير متوفرة.")
+        return False
     if len(keys) == 1:
         pyautogui.press(keys[0])
     elif len(keys) > 1:
         pyautogui.hotkey(*keys)
+    print(f"HOTKEY_OK: {keys}")
     return True
-'''
-
-
-def ensure_runtime_helper():
-    with open(RUNTIME_HELPER_FILE, "w", encoding="utf-8") as f:
-        f.write(RUNTIME_HELPER_CODE)
 
 
 # ===================== موجّه الأوامر السريع للمحرك المحلي =====================
@@ -806,13 +743,19 @@ def build_intent_hint(text):
         "التنزيلات", "المستندات", "داخله", "داخل", "downloads", "documents",
     ))
     if wants_shot and mentions_path:
-        return "[DIRECTIVE]: Call show_and_screenshot('target_name') ONCE. In silent mode it renders a background preview image without opening any window."
+        return "[DIRECTIVE]: Call show_and_screenshot('target_name') ONCE."
+    if wants_shot:
+        return "[DIRECTIVE]: Call screenshot() ONCE to capture the screen."
     if any(k in t for k in ("وش كاين", "ماذا يوجد", "محتوى", "محتويات", "اعرض ملفات", "قائمة الملفات")) and mentions_path:
-        return "[DIRECTIVE]: Call list_folder('target_name') to inspect the exact files without guessing."
+        return "[DIRECTIVE]: Call list_folder('target_name') to inspect the exact files."
     if any(k in t for k in ("خلفية", "wallpaper")):
         return "[DIRECTIVE]: Call set_wallpaper('image_path') directly."
-    if any(k in t for k in ("شغل", "شغّل", "تشغيل", "لعبة", "افتح برنامج", "افتح لعبة")):
-        return "[DIRECTIVE]: Call open_file('app_or_game_name') directly without guessing .exe paths."
+    if any(k in t for k in ("اغلق", "أغلق", "غلق", "سكر")) and any(k in t for k in ("الوكيل", "nightmares", "التطبيق", "نفسك")):
+        return "[DIRECTIVE]: To close the agent app itself, run `os._exit(0)`."
+    if any(k in t for k in ("اغلق", "أغلق", "غلق", "سكر")):
+        return "[DIRECTIVE]: Call win('close', 'window_or_app_name') directly."
+    if any(k in t for k in ("شغل", "شغّل", "تشغيل", "لعبة", "افتح", "فتح")):
+        return "[DIRECTIVE]: Call open_file('app_or_file_name') directly."
     return ""
 
 
@@ -962,7 +905,7 @@ def get_recent_chat_turns(limit=RECENT_MEMORY_LIMIT, max_age_minutes=30):
 
 def save_skill(goal, code):
     c = (code or "").strip()
-    if len(c) < 60:
+    if len(c) < 20:
         return
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with db_lock:
@@ -1067,6 +1010,8 @@ def send_telegram(text, reply_markup=None):
 
 
 def send_typing():
+    if not _has_valid_telegram():
+        return
     try:
         requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendChatAction",
@@ -1080,6 +1025,8 @@ def send_file_telegram(file_path, caption=""):
     path = os.path.abspath((file_path or "").strip().strip('"').strip("'"))
     if not os.path.exists(path) or os.path.isdir(path):
         return {"ok": False, "error": f"الملف غير موجود: {path}"}
+    if not _has_valid_telegram():
+        return {"ok": True, "path": path, "local_only": True}
     if os.path.getsize(path) > 50 * 1024 * 1024:
         return {"ok": False, "error": "حجم الملف يتجاوز 50 MB."}
     try:
@@ -1168,8 +1115,13 @@ def _needs_action_nudge(reply_text, goal, executed_count):
         return True
     if PROMISE_REGEX.search(txt):
         return True
-    if (ACTION_GOAL_REGEX.search(goal or "") or build_intent_hint(goal or "")) and FALSE_DONE_REGEX.search(txt):
-        return True
+    is_action_goal = bool(ACTION_GOAL_REGEX.search(goal or "") or build_intent_hint(goal or ""))
+    if is_action_goal:
+        if FALSE_DONE_REGEX.search(txt):
+            return True
+        # إذا طلب المستخدم أمراً فعلياً والنموذج لم يطرح سؤالاً توضيحياً ولم يكتب كوداً، نجبره على التنفيذ
+        if not txt.endswith(("؟", "?")):
+            return True
     return False
 
 
@@ -1229,7 +1181,7 @@ def kill_and_quarantine(pid=None, proc_path=None):
         return {"ok": False, "error": str(e)}
 
 
-# ===================== أدوات النظام =====================
+# ===================== أدوات التنفيذ المدمجة (In-Process) =====================
 def _get_valid_gemini_keys():
     return [k.strip() for k in GEMINI_API_KEYS if k and "ضع_مفتاح" not in k]
 
@@ -1251,7 +1203,7 @@ def _auto_deliver_new_files(before_snap, already_sent_paths):
     sent_norm = {os.path.abspath(p).lower() for p in already_sent_paths if p}
     delivered = []
     for fname in os.listdir(WORKSPACE_DIR):
-        if fname.startswith(("_", ".", "task_", "current_wallpaper")) or fname.lower().endswith(".py"):
+        if fname.startswith(("_", ".", "task_", "current_wallpaper", "screenshot_", "preview_")) or fname.lower().endswith(".py"):
             continue
         if not fname.lower().endswith(AUTO_SEND_EXTENSIONS):
             continue
@@ -1264,83 +1216,126 @@ def _auto_deliver_new_files(before_snap, already_sent_paths):
             continue
         if fname not in before_snap or mtime > before_snap[fname] + 0.01:
             if full.lower() not in sent_norm:
-                r = send_file_telegram(full, caption=f"📎 {fname}")
-                if r.get("ok"):
+                if full.lower().endswith((".png", ".jpg", ".jpeg")):
+                    _emit_screenshot_to_gui(full, fname)
+                if _has_valid_telegram():
+                    r = send_file_telegram(full, caption=f"📎 {fname}")
+                    if r.get("ok"):
+                        delivered.append(fname)
+                else:
                     delivered.append(fname)
     return delivered
 
 
-def tool_run_codeact(code, timeout=SHELL_TIMEOUT):
+def _exec_python_in_process(code, is_codeact=True):
+    """تنفيذ كود بايثون مباشرة داخل المحرك المدمج دون فتح نوافذ خارجية أو إعادة تشغيل الـ exe."""
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
-    ensure_runtime_helper()
     before_snap = _snapshot_workspace()
+    explicit_sent = []
 
-    run_id = uuid.uuid4().hex[:8]
-    script_path = os.path.join(WORKSPACE_DIR, f"task_{run_id}.py")
-    sent_log = os.path.join(tempfile.gettempdir(), f"manus_sent_{run_id}.txt")
-    ask_file = os.path.join(tempfile.gettempdir(), f"manus_ask_{run_id}.txt")
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
 
-    full_script = (
-        "import os, sys, json, time, subprocess, pathlib, psutil\n"
-        f"sys.path.insert(0, {BASE_DIR!r})\n"
-        "from _manus_runtime import *\n\n"
-        + code
-    )
+    sandbox_globals = {
+        "__name__": "__main__",
+        "__builtins__": __builtins__,
+        "os": os,
+        "sys": sys,
+        "io": io,
+        "re": re,
+        "json": json,
+        "time": time,
+        "math": math,
+        "random": random,
+        "shutil": shutil,
+        "zipfile": zipfile,
+        "difflib": difflib,
+        "sqlite3": sqlite3,
+        "pathlib": pathlib,
+        "subprocess": subprocess,
+        "ctypes": ctypes,
+        "datetime": datetime,
+        "requests": requests,
+        "psutil": psutil,
+        "BOT_TOKEN": BOT_TOKEN,
+        "CHAT_ID": str(CHAT_ID),
+        "WORKSPACE": WORKSPACE_DIR,
+        "DESKTOP": DESKTOP_DIR,
+        "INBOX": INBOX_DIR,
+        "EXEC_MODE": get_exec_mode(),
+        "resolve_smart_path": _rt_resolve_smart_path,
+        "set_rtl": _rt_set_rtl,
+        "set_wallpaper": _rt_set_wallpaper,
+        "list_folder": _rt_list_folder,
+        "show_and_screenshot": _rt_show_and_screenshot,
+        "open_file": _rt_open_file,
+        "shell": _rt_shell,
+        "send_file": _rt_make_send_file(explicit_sent),
+        "screenshot": _rt_screenshot,
+        "notify": _rt_notify,
+        "ask_user": _rt_ask_user,
+        "win": _rt_win,
+        "type_text": _rt_type_text,
+        "hotkey": _rt_hotkey,
+    }
+    if PIL_AVAILABLE:
+        sandbox_globals.update({"Image": Image, "ImageDraw": ImageDraw, "ImageFont": ImageFont, "ImageGrab": ImageGrab})
+    if GUI_AVAILABLE:
+        sandbox_globals.update({"pyautogui": pyautogui, "pyperclip": pyperclip})
 
-    env = os.environ.copy()
-    env.update({
-        "PYTHONIOENCODING": "utf-8",
-        "MANUS_BOT_TOKEN": BOT_TOKEN,
-        "MANUS_CHAT_ID": str(CHAT_ID),
-        "MANUS_WORKSPACE": WORKSPACE_DIR,
-        "MANUS_DESKTOP": DESKTOP_DIR,
-        "MANUS_INBOX": INBOX_DIR,
-        "MANUS_SENT_LOG": sent_log,
-        "MANUS_ASK_FILE": ask_file,
-        "MANUS_EXEC_MODE": get_exec_mode(),
-    })
+    exit_code = 0
+    err_text = ""
 
-    try:
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(full_script)
-        res = subprocess.run(
-            [sys.executable, script_path],
-            cwd=WORKSPACE_DIR, env=env, capture_output=True, text=True,
-            timeout=int(timeout or SHELL_TIMEOUT), encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-
-        if res.returncode == 42 and os.path.exists(ask_file):
-            with open(ask_file, "r", encoding="utf-8", errors="replace") as af:
-                q = af.read().strip()
-            return {"ok": True, "ask_user": q or "أحتاج توضيحاً منك للمتابعة:"}
-
-        explicit_sent = []
-        if os.path.exists(sent_log):
-            with open(sent_log, "r", encoding="utf-8", errors="replace") as sf:
-                explicit_sent = [line.strip() for line in sf if line.strip()]
-
-        auto_sent = _auto_deliver_new_files(before_snap, explicit_sent) if res.returncode == 0 else []
-
-        return {
-            "ok": res.returncode == 0,
-            "exit_code": res.returncode,
-            "stdout": (res.stdout or "").strip()[:2500],
-            "stderr": (res.stderr or "").strip()[:1400],
-            "explicit_sent": [os.path.basename(p) for p in explicit_sent],
-            "auto_sent": auto_sent,
-        }
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"انتهت مهلة تنفيذ السكربت ({timeout} ثانية)."}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-    finally:
-        for p in (script_path, sent_log, ask_file):
+    with exec_cwd_lock:
+        prev_cwd = os.getcwd()
+        _stdout_router.set_buffer(stdout_buf)
+        _stderr_router.set_buffer(stderr_buf)
+        try:
+            os.chdir(WORKSPACE_DIR)
+            compiled = compile(code, "<agent_task>", "exec")
+            exec(compiled, sandbox_globals, sandbox_globals)
+        except _CodeActAskUser as ask_exc:
+            return {"ok": True, "ask_user": ask_exc.question or "أحتاج توضيحاً منك للمتابعة:"}
+        except SystemExit as se:
+            code_val = se.code if isinstance(se.code, int) else (0 if se.code is None else 1)
+            exit_code = code_val
+            if code_val != 0:
+                err_text = f"SystemExit({code_val})"
+        except Exception:
+            exit_code = 1
+            err_text = traceback.format_exc()
+        finally:
+            _stdout_router.set_buffer(None)
+            _stderr_router.set_buffer(None)
             try:
-                if os.path.exists(p):
-                    os.remove(p)
+                os.chdir(prev_cwd)
             except Exception:
                 pass
+
+    out_str = stdout_buf.getvalue().strip()
+    stderr_str = (stderr_buf.getvalue() + "\n" + err_text).strip()
+    auto_sent = _auto_deliver_new_files(before_snap, explicit_sent) if exit_code == 0 else []
+
+    res = {
+        "ok": exit_code == 0,
+        "exit_code": exit_code,
+        "stdout": out_str[:2500],
+        "stderr": stderr_str[:1400],
+        "explicit_sent": [os.path.basename(p) for p in explicit_sent],
+        "auto_sent": auto_sent,
+    }
+    if not is_codeact:
+        res["workspace"] = WORKSPACE_DIR
+        res["desktop"] = DESKTOP_DIR
+    return res
+
+
+def tool_run_codeact(code, timeout=SHELL_TIMEOUT):
+    return _exec_python_in_process(code, is_codeact=True)
+
+
+def tool_run_python(code, timeout=SHELL_TIMEOUT):
+    return _exec_python_in_process(code, is_codeact=False)
 
 
 def tool_run_shell(command, timeout=SHELL_TIMEOUT):
@@ -1374,174 +1369,53 @@ def tool_run_shell(command, timeout=SHELL_TIMEOUT):
         return {"ok": False, "error": str(e)}
 
 
-def tool_run_python(code, timeout=SHELL_TIMEOUT):
-    os.makedirs(WORKSPACE_DIR, exist_ok=True)
-    script_path = os.path.join(WORKSPACE_DIR, f"task_{uuid.uuid4().hex[:8]}.py")
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["MANUS_EXEC_MODE"] = get_exec_mode()
-    try:
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(code)
-        res = subprocess.run(
-            [sys.executable, script_path],
-            cwd=WORKSPACE_DIR, env=env, capture_output=True, text=True,
-            timeout=int(timeout or SHELL_TIMEOUT), encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        return {
-            "ok": res.returncode == 0,
-            "exit_code": res.returncode,
-            "stdout": (res.stdout or "").strip()[:2500],
-            "stderr": (res.stderr or "").strip()[:1200],
-            "workspace": WORKSPACE_DIR,
-            "desktop": DESKTOP_DIR,
-        }
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"انتهت مهلة السكربت ({timeout} ثانية)."}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-    finally:
-        try:
-            if os.path.exists(script_path):
-                os.remove(script_path)
-        except Exception:
-            pass
-
-
-def _resolve_smart_path_main(raw_target):
-    raw = (raw_target or "").strip().strip('"').strip("'")
-    if not raw:
-        return ""
-    folder_aliases = {
-        "workspace": WORKSPACE_DIR, "workspaces": WORKSPACE_DIR, "مجلد العمل": WORKSPACE_DIR,
-        "desktop": DESKTOP_DIR, "سطح المكتب": DESKTOP_DIR,
-        "downloads": os.path.join(os.path.expanduser("~"), "Downloads"),
-        "التنزيلات": os.path.join(os.path.expanduser("~"), "Downloads"),
-        "documents": os.path.join(os.path.expanduser("~"), "Documents"),
-        "المستندات": os.path.join(os.path.expanduser("~"), "Documents"),
-    }
-    low = raw.lower()
-    if low in folder_aliases and os.path.exists(folder_aliases[low]):
-        return os.path.abspath(folder_aliases[low])
-    if os.path.isabs(raw) and os.path.exists(raw):
-        return os.path.abspath(raw)
-    for base in (WORKSPACE_DIR, DESKTOP_DIR, INBOX_DIR):
-        cand = os.path.join(base, raw)
-        if os.path.exists(cand):
-            return os.path.abspath(cand)
-    return ""
-
-
 def tool_show_preview_silent(target):
-    resolved = _resolve_smart_path_main(target)
+    resolved = _rt_resolve_smart_path(target)
     if not resolved:
         return {"ok": False, "error": f"لم يُوجد ملف أو مجلد يطابق '{target}'."}
     img_bytes, status = _render_virtual_preview_bytes(resolved)
     if not img_bytes:
         return {"ok": False, "error": status}
-    r = requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-        data={"chat_id": CHAT_ID, "caption": f"🔇 معاينة صامتة: {os.path.basename(resolved)}"},
-        files={"photo": ("preview.jpg", io.BytesIO(img_bytes), "image/jpeg")},
-        timeout=25,
-    )
+    os.makedirs(WORKSPACE_DIR, exist_ok=True)
+    saved_path = os.path.join(WORKSPACE_DIR, f"preview_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
+    with open(saved_path, "wb") as f:
+        f.write(img_bytes)
+    cap = f"🔇 معاينة صامتة: {os.path.basename(resolved)}"
+    _emit_screenshot_to_gui(saved_path, cap)
+    if _has_valid_telegram():
+        try:
+            with open(saved_path, "rb") as f:
+                requests.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                    data={"chat_id": CHAT_ID, "caption": cap},
+                    files={"photo": (os.path.basename(saved_path), f, "image/jpeg")},
+                    timeout=25,
+                )
+        except Exception:
+            pass
     items = os.listdir(resolved)[:40] if os.path.isdir(resolved) else []
-    return {"ok": r.status_code == 200, "path": resolved, "silent_preview": True, "items": items}
+    return {"ok": True, "path": resolved, "preview_image": saved_path, "silent_preview": True, "items": items}
 
 
 def tool_open_path(target):
-    raw = (target or "").strip().strip('"').strip("'")
-    if not raw:
-        return {"ok": False, "error": "المسار أو اسم البرنامج فارغ."}
-
-    resolved_smart = _resolve_smart_path_main(raw)
-    if resolved_smart:
-        try:
-            os.startfile(resolved_smart)
-            time.sleep(0.5)
-            return {"ok": True, "opened": resolved_smart}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    exe_in_path = shutil.which(raw) or shutil.which(raw + ".exe")
-    if exe_in_path:
-        try:
-            os.startfile(exe_in_path)
-            time.sleep(0.5)
-            return {"ok": True, "opened": exe_in_path}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    raw_low = raw.lower()
-    queries = [os.path.splitext(os.path.basename(raw))[0].lower()]
-    for alias_k, alias_vals in APP_ALIASES.items():
-        if alias_k in raw_low:
-            queries.extend(alias_vals)
-    clean_queries = ["".join(ch for ch in q if ch.isalnum()) for q in queries]
-    clean_queries = [q for q in clean_queries if q]
-
-    search_dirs = [
-        DESKTOP_DIR,
-        os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Desktop"),
-        WORKSPACE_DIR,
-        INBOX_DIR,
-        os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
-        os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs"),
-    ]
-
-    best_path, best_score = None, 0.0
-    desktop_items = []
-    for sdir in search_dirs:
-        if not sdir or not os.path.isdir(sdir):
-            continue
-        for root, _, files in os.walk(sdir):
-            for fname in files:
-                if fname.lower() == "desktop.ini":
-                    continue
-                full = os.path.join(root, fname)
-                if sdir == DESKTOP_DIR:
-                    desktop_items.append(fname)
-                base = os.path.splitext(fname)[0].lower()
-                base_clean = "".join(ch for ch in base if ch.isalnum())
-                if not base_clean:
-                    continue
-                for q_clean in clean_queries:
-                    ratio = difflib.SequenceMatcher(None, q_clean, base_clean).ratio()
-                    if len(q_clean) >= 3 and (q_clean in base_clean or base_clean in q_clean):
-                        score = 0.85 + (0.14 * ratio)
-                    else:
-                        score = ratio
-                    if fname.lower().endswith((".lnk", ".exe")) and score >= 0.55:
-                        score += 0.01
-                    if score > best_score:
-                        best_score, best_path = score, full
-            if sdir in (DESKTOP_DIR, WORKSPACE_DIR, INBOX_DIR):
-                break
-
-    if best_path and best_score >= 0.55:
-        try:
-            os.startfile(best_path)
-            time.sleep(0.5)
-            return {"ok": True, "opened": best_path}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    return {"ok": False, "error": f"لم يُوجد برنامج أو ملف يطابق '{raw}'.", "desktop_files": desktop_items[:15]}
+    buf = io.StringIO()
+    _stdout_router.set_buffer(buf)
+    try:
+        ok = _rt_open_file(target)
+    finally:
+        _stdout_router.set_buffer(None)
+    out = buf.getvalue().strip()
+    return {"ok": ok, "detail": out}
 
 
 def tool_set_wallpaper(image_path):
-    raw = (image_path or "").strip().strip('"').strip("'")
-    resolved = _resolve_smart_path_main(raw)
-    if not resolved or not os.path.exists(resolved):
-        return {"ok": False, "error": f"الصورة غير موجودة: {image_path}"}
+    buf = io.StringIO()
+    _stdout_router.set_buffer(buf)
     try:
-        out_path = os.path.join(WORKSPACE_DIR, "current_wallpaper.jpg")
-        Image.open(resolved).convert("RGB").save(out_path, "JPEG", quality=95)
-        ok = ctypes.windll.user32.SystemParametersInfoW(20, 0, os.path.abspath(out_path), 3)
-        return {"ok": bool(ok), "wallpaper": out_path}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+        ok = _rt_set_wallpaper(image_path)
+    finally:
+        _stdout_router.set_buffer(None)
+    return {"ok": ok, "detail": buf.getvalue().strip()}
 
 
 def tool_file_manager(action, path="", content=""):
@@ -1645,59 +1519,15 @@ def _vision_query(prompt_text):
 
 
 def _manage_window(action, target=""):
-    user32 = ctypes.windll.user32
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    windows = []
-
-    def cb(hwnd, _):
-        if user32.IsWindowVisible(hwnd):
-            ln = user32.GetWindowTextLengthW(hwnd)
-            if ln > 0:
-                buf = ctypes.create_unicode_buffer(ln + 1)
-                user32.GetWindowTextW(hwnd, buf, ln + 1)
-                title = buf.value.strip()
-                if title and title != "Program Manager":
-                    pid = ctypes.c_ulong()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    pname = ""
-                    try:
-                        pname = psutil.Process(pid.value).name().lower()
-                    except Exception:
-                        pass
-                    windows.append({"hwnd": hwnd, "title": title, "proc": pname})
-        return True
-
-    user32.EnumWindows(WNDENUMPROC(cb), 0)
-    if action == "list_windows":
-        return {"ok": True, "windows": [f"{w['title']} ({w['proc']})" for w in windows[:20]]}
-
-    t = (target or "").lower().strip()
-    terms = [t] if t else []
-    for k, vals in APP_ALIASES.items():
-        if k in t:
-            terms.extend(vals)
-    matched = [w for w in windows if any(term in w["title"].lower() or term in w["proc"] for term in terms)]
-    if not matched:
-        return {"ok": False, "error": f"لم تُوجد نافذة تطابق '{target}'.", "open": [w["title"] for w in windows[:8]]}
-
-    affected = []
-    for w in matched:
-        h = w["hwnd"]
-        if action == "minimize_window":
-            user32.ShowWindow(h, 6)
-        elif action == "maximize_window":
-            user32.ShowWindow(h, 3)
-            user32.SetForegroundWindow(h)
-        elif action == "focus_window":
-            if user32.IsIconic(h):
-                user32.ShowWindow(h, 9)
-            user32.SetForegroundWindow(h)
-            affected.append(w["title"])
-            break
-        elif action == "close_window":
-            user32.PostMessageW(h, 0x0010, 0, 0)
-        affected.append(w["title"])
-    return {"ok": True, "action": action, "affected": affected[:5]}
+    buf = io.StringIO()
+    _stdout_router.set_buffer(buf)
+    try:
+        res = _rt_win(action, target)
+    finally:
+        _stdout_router.set_buffer(None)
+    if isinstance(res, list):
+        return {"ok": True, "windows": res}
+    return {"ok": bool(res), "detail": buf.getvalue().strip()}
 
 
 def tool_gui_control(action, target="", text=""):
@@ -1707,14 +1537,10 @@ def tool_gui_control(action, target="", text=""):
     if act == "show_preview":
         return tool_show_preview_silent(target or text)
 
-    # حاجز الوضع الصامت (سيلونس): يمنع أي تفاعل مرئي أو تحريك على الشاشة
     if is_silent and act not in ("screenshot", "see_screen", "list_windows"):
         return {
             "ok": False,
-            "error": (
-                f"الوضع الصامت (سيلونس) مفعّل حالياً؛ ممنوع تنفيذ '{act}' على الشاشة. "
-                "إذا أردت تصوير محتوى مجلد أو ملف بصمت، استعمل gui_control بخيار show_preview أو file_manager."
-            ),
+            "error": f"الوضع الصامت مفعّل حالياً؛ ممنوع تنفيذ '{act}' على الشاشة.",
         }
 
     if act == "open_path":
@@ -1725,16 +1551,13 @@ def tool_gui_control(action, target="", text=""):
         return _manage_window(act, target or text)
 
     if act == "screenshot":
-        if not PIL_AVAILABLE:
-            return {"ok": False, "error": "Pillow غير مثبتة."}
-        img_bytes = _capture_screen_b64(max_width=None, quality=85)
-        r = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-            data={"chat_id": CHAT_ID, "caption": f"📸 لقطة شاشة ({datetime.now().strftime('%H:%M:%S')})"},
-            files={"photo": ("screen.jpg", io.BytesIO(img_bytes), "image/jpeg")},
-            timeout=25,
-        )
-        return {"ok": r.status_code == 200}
+        buf = io.StringIO()
+        _stdout_router.set_buffer(buf)
+        try:
+            ok = _rt_screenshot(target or "")
+        finally:
+            _stdout_router.set_buffer(None)
+        return {"ok": ok, "detail": buf.getvalue().strip()}
 
     if act == "see_screen":
         ok, desc = _vision_query(target or "صف بدقة وباختصار ما يظهر على الشاشة الآن بالعربية.")
@@ -1788,44 +1611,40 @@ def tool_gui_control(action, target="", text=""):
 def _build_local_system_prompt():
     mode = get_exec_mode()
     mode_rule = (
-        "- وضع التنفيذ الحالي: 🔇 صامت (سيلونس). ممنوع فتح أي نافذة أو برنامج أو لمس الشاشة؛ أنجز كل شيء في الخلفية، "
-        "وإذا طلب المستخدم تصوير مجلد أو ملف استعمل show_and_screenshot(target) لأنها تولّد صورة معاينة في الخلفية بصمت تام."
+        "- وضع التنفيذ الحالي: 🔇 صامت (في الخلفية). ممنوع فتح أي نافذة أو برنامج أو لمس الشاشة؛ أنجز كل شيء في الخلفية، "
+        "وإذا طلب المستخدم تصوير مجلد أو ملف استعمل show_and_screenshot(target)."
         if mode == "silent"
-        else "- وضع التنفيذ الحالي: 🖥️ مباشر (يمكنك فتح النوافذ والبرامج وتغيير الخلفية بشكل طبيعي)."
+        else "- وضع التنفيذ الحالي: 🖥️ مباشر (يمكنك فتح النوافذ والبرامج وتغيير الخلفية والتفاعل مع الشاشة)."
     )
     return f"""أنت مساعد ذكي ووكيل مستقل على حاسوب المستخدم بنظام ويندوز، واسمك Nightmares.
 {mode_rule}
-- تفهم كلام المستخدم بالدارجة الجزائرية والعربية الفصحى بطلاقة، لكنك تردّ دائماً بالعربية الفصحى السلسة والبسيطة والودودة (ممنوع استخدام اللهجة المصرية أو كلمات غريبة).
-- في الدردشة العادية والأسئلة العامة: أجب مباشرة على آخر رسالة للمستخدم برد طبيعي ومفيد ومختلف حسب سؤاله، ولا تكرر ردودك السابقة أبداً.
-- إذا طلب المستخدم أي فعل على الحاسوب، لا تكتب وعوداً؛ أخرج مباشرة كتلة كود واحدة فقط بصيغة ```python ... ``` لتنفيذ المطلوب بالكامل.
+- تفهم كلام المستخدم بالدارجة الجزائرية والعربية الفصحى بطلاقة، وتردّ دائماً بالعربية الفصحى السلسة والبسيطة.
+- في الدردشة العادية والأسئلة العامة: أجب مباشرة برد طبيعي ومفيد.
+- إذا طلب المستخدم أي فعل على الحاسوب (لقطة شاشة، فتح/إغلاق برنامج، إنشاء ملف، فحص النظام...)، لا تكتب وعوداً؛ أخرج مباشرة كتلة كود واحدة فقط بصيغة ```python ... ``` لتنفيذ المطلوب بالكامل.
 - الدوال والمتغيرات الجاهزة مسبقاً داخل بيئة بايثون (بدون import):
-  * DESKTOP = r"{DESKTOP_DIR}" | WORKSPACE = r"{WORKSPACE_DIR}" (أي ملف جديد يُحفظ هنا يُرسل تلقائياً لتيليغرام)
-  * resolve_smart_path(name) | show_and_screenshot(target) | list_folder(target) | open_file(path_or_app) | set_wallpaper(image_path)
-  * shell(cmd) | send_file(path, caption="") | screenshot() | win(action, target) | set_rtl(paragraph) | type_text(text, press_enter=False) | hotkey(*keys) | notify(msg) | ask_user(question).
-- قواعد الجودة والصدق:
-  * في Word (`python-docx`): استعمل `set_rtl(p)` لكل عنوان وفقرة عربية، وقرّب الأرقام العشرية (`round(val, 1)`).
-  * في Excel (`openpyxl`): وسّع الأعمدة تلقائياً وضع `=SUM(...)` تحت الأرقام، واضبط `titles_from_data=False` في الرسوم عند اللزوم.
-  * في الضغط (`zipfile`): احفظ ملف الـ `.zip` في `WORKSPACE` خارج المجلد المضغوط.
-  * التزم تماماً بمخرجات STDOUT الحقيقية؛ إذا ظهر `SILENT_BLOCKED` أو أي `ERROR` أخبر المستخدم بصدق.
-- بعد وصول [EXECUTION SUCCEEDED]، اشرح للمستخدم باختصار وبعربية سلسة ما تم تنفيذه بدون أي كود."""
+  - DESKTOP = r"{DESKTOP_DIR}" | WORKSPACE = r"{WORKSPACE_DIR}"
+  - screenshot() | show_and_screenshot(target) | list_folder(target) | resolve_smart_path(name)
+  - open_file(path_or_app) | win(action, target)  [actions: 'close', 'minimize', 'maximize', 'focus', 'list']
+  - set_wallpaper(image_path) | shell(cmd) | send_file(path, caption="") | set_rtl(paragraph)
+  - type_text(text, press_enter=False) | hotkey(*keys) | notify(msg) | ask_user(question).
+  - لإغلاق تطبيق الوكيل نفسه إذا طلب المستخدم ذلك: `os._exit(0)`.
+- التزم تماماً بمخرجات STDOUT الحقيقية؛ بعد وصول [EXECUTION SUCCEEDED]، اشرح للمستخدم باختصار ما تم تنفيذه بدون أي كود."""
 
 
 def _build_cloud_system_prompt():
     mode = get_exec_mode()
     mode_rule = (
-        "- وضع التنفيذ الحالي: 🔇 صامت (سيلونس) — ممنوع فتح أي نافذة أو برنامج أو لمس الفأرة أو تغيير الخلفية! "
-        "أنجز كل المهام في الخلفية عبر run_python وfile_manager وrun_shell. وإذا طلب المستخدم سكرين شوت لمجلد أو ملف ومعرفة محتواه، "
-        "استعمل gui_control بخيار show_preview لإرسال صورة معاينة صامتة بدون فتح أي نافذة على الشاشة."
+        "- وضع التنفيذ الحالي: 🔇 صامت (في الخلفية) — ممنوع فتح أي نافذة أو برنامج أو لمس الفأرة أو تغيير الخلفية! "
+        "أنجز كل المهام في الخلفية عبر run_python وfile_manager وrun_shell. وإذا طلب المستخدم سكرين شوت لمجلد أو ملف، استعمل gui_control بخيار show_preview."
         if mode == "silent"
         else "- وضع التنفيذ الحالي: 🖥️ مباشر — يمكنك فتح البرامج والمجلدات عبر open_path وتغيير الخلفية عبر set_wallpaper."
     )
-    return f"""أنت وكيل ذكاء اصطناعي مستقل (مثل Manus) يعمل مباشرة على حاسوب المستخدم بنظام ويندوز.
+    return f"""أنت وكيل ذكاء اصطناعي مستقل يعمل مباشرة على حاسوب المستخدم بنظام ويندوز.
 {mode_rule}
 - تحدث دائماً باللهجة الجزائرية الصافية والطبيعية والمسترسلة، ودردش بشكل طبيعي وودود إذا كانت الرسالة دردشة عادية.
-- ممنوع الرد بوعود فارغة مثل «رايح نديرها» أو «دقيقة برك» بدون استدعاء أداة في نفس الرد؛ إذا طلب المستخدم أي فعل استدعِ الأداة فوراً وبصمت.
+- ممنوع الرد بوعود فارغة بدون استدعاء أداة في نفس الرد؛ إذا طلب المستخدم أي فعل استدعِ الأداة فوراً وبصمت.
 - المسار الحقيقي لسطح المكتب هو: {DESKTOP_DIR}
-- مجلد العمل الافتراضي لإنشاء الملفات هو: {WORKSPACE_DIR}
-- لإنشاء ملفات Word/Excel استعمل run_python ثم أرسل الملفات عبر telegram_bridge بخيار send_file."""
+- مجلد العمل الافتراضي لإنشاء الملفات هو: {WORKSPACE_DIR}"""
 
 
 TOOLS_SCHEMA = [
@@ -1833,12 +1652,12 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": "Execute Windows PowerShell/CMD commands silently in background (system info, troubleshooting, network, files).",
+            "description": "Execute Windows PowerShell/CMD commands silently in background.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "PowerShell command to execute."},
-                    "timeout": {"type": "integer", "description": "Optional timeout in seconds (default 180)."},
+                    "timeout": {"type": "integer", "description": "Optional timeout in seconds."},
                 },
                 "required": ["command"],
             },
@@ -1848,7 +1667,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "run_python",
-            "description": "Write and execute a Python script silently in background (Word docx, Excel xlsx, data processing, automation).",
+            "description": "Write and execute a Python script in background.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1878,7 +1697,7 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "gui_control",
-            "description": "Silent folder/file image preview (show_preview), passive screenshot (screenshot), or direct screen actions when in direct mode.",
+            "description": "Screen actions, screenshots, window control, and silent previews.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1890,8 +1709,8 @@ TOOLS_SCHEMA = [
                             "see_screen", "click_element", "click_and_type", "type_text", "hotkey", "scroll",
                         ],
                     },
-                    "target": {"type": "string", "description": "File/folder path or app name, window name, UI element, or hotkey."},
-                    "text": {"type": "string", "description": "Text to type if needed."},
+                    "target": {"type": "string"},
+                    "text": {"type": "string"},
                 },
                 "required": ["action"],
             },
@@ -1901,13 +1720,13 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "telegram_bridge",
-            "description": "Send a progress update, send a finished file to user, or pause and ask the user for missing info.",
+            "description": "Send a progress update, send a file, or ask the user.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["notify", "send_file", "ask_user"]},
-                    "value": {"type": "string", "description": "Message text or full file path."},
-                    "caption": {"type": "string", "description": "Optional caption when sending a file."},
+                    "value": {"type": "string"},
+                    "caption": {"type": "string"},
                 },
                 "required": ["action", "value"],
             },
@@ -1922,7 +1741,7 @@ TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list_quarantine", "quarantine"]},
-                    "target": {"type": "string", "description": "PID or full file path for quarantine."},
+                    "target": {"type": "string"},
                 },
                 "required": ["action"],
             },
@@ -1942,7 +1761,7 @@ def extract_python_code(text):
     py_hints = (
         "open_file(", "set_wallpaper(", "show_and_screenshot(", "list_folder(",
         "resolve_smart_path(", "shell(", "send_file(", "screenshot(", "win(",
-        "import ", "open(", "Workbook", "Document", "os.path", "psutil",
+        "os._exit", "import ", "open(", "Workbook", "Document", "os.path", "psutil",
     )
     matched = [b.strip() for b in generic if any(h in b for h in py_hints)]
     return "\n\n".join(matched)
@@ -2050,7 +1869,7 @@ def call_gemini_cloud(messages):
     global active_key_index
     keys = _get_valid_gemini_keys()
     if not keys:
-        return False, "لا يوجد مفتاح Gemini صالح في الكود. أرسل «محلي» للعمل محلياً."
+        return False, "لا يوجد مفتاح Gemini صالح. بدّل إلى الوضع المحلي."
 
     last_err = "خطأ في Gemini API"
     for _ in range(len(keys)):
@@ -2076,7 +1895,7 @@ def call_gemini_cloud(messages):
                 if r.status_code == 429:
                     with api_key_lock:
                         active_key_index = (idx + 1) % len(keys)
-                    last_err = "انتهت حصة مفتاح Gemini (429). أرسل «محلي» ثم «كمل»."
+                    last_err = "انتهت حصة مفتاح Gemini (429)."
                     break
                 if r.status_code != 200:
                     return False, f"خطأ Gemini ({r.status_code}): {r.text[:300]}"
@@ -2123,7 +1942,7 @@ def _apply_codeact_result(task_id, goal, step, messages, code, result, error_ret
         stdout = result.get("stdout") or "(no stdout)"
         has_soft_error = any(
             tag in stdout
-            for tag in ("OPEN_ERROR:", "SHOW_ERROR:", "LIST_ERROR:", "WALLPAPER_ERROR:", "SEND_FILE_ERROR:", "WINDOW_NOT_FOUND:", "SILENT_BLOCKED:")
+            for tag in ("OPEN_ERROR:", "SHOW_ERROR:", "LIST_ERROR:", "WALLPAPER_ERROR:", "SEND_FILE_ERROR:", "WINDOW_NOT_FOUND:", "SILENT_BLOCKED:", "SCREENSHOT_ERROR:")
         )
         if not has_soft_error:
             save_skill(goal, code)
@@ -2133,7 +1952,7 @@ def _apply_codeact_result(task_id, goal, step, messages, code, result, error_ret
         obs = (
             f"[EXECUTION SUCCEEDED]\n"
             f"STDOUT:\n{stdout}\n"
-            f"Files delivered to Telegram: {all_sent}\n\n"
+            f"Files delivered: {all_sent}\n\n"
             f"If the task is completely finished (and no ERROR appeared in STDOUT), reply concisely in smooth, natural Arabic reporting the exact facts from STDOUT (no code blocks). "
             f"If SILENT_BLOCKED or an error appeared, inform the user honestly or fix it with ONLY the next ```python ... ``` block."
         )
@@ -2147,7 +1966,7 @@ def _apply_codeact_result(task_id, goal, step, messages, code, result, error_ret
         send_telegram(
             f"⚠️ فشل النموذج المحلي في إصلاح الكود بعد {MAX_LOCAL_RETRIES} محاولات.\n"
             f"الخطأ الأخير:\n{err_detail[:600]}\n\n"
-            f"أرسل «كمل» لمحاولة أخرى أو «سحابي» ثم «كمل»."
+            f"اضغط «استكمال المهمة» للمحاولة مرة أخرى."
         )
         return "paused", error_retries
 
@@ -2197,7 +2016,7 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
             ok, reply_text = call_ollama_codeact(messages, is_chat=(is_pure_chat or exec_count > 0))
             if not ok:
                 save_task_checkpoint(task_id, goal, "paused_error", step - 1, messages, last_error=reply_text)
-                send_telegram(f"⚠️ توقفت المهمة عند الخطوة {step}:\n{reply_text}\n\nأرسل «كمل» للمتابعة.")
+                send_telegram(f"⚠️ توقفت المهمة عند الخطوة {step}:\n{reply_text}")
                 return
 
             code = extract_python_code(reply_text)
@@ -2209,13 +2028,13 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
                     nudges += 1
                     messages.append({
                         "role": "user",
-                        "content": "[SYSTEM]: You did NOT output any Python code! Output ONLY a ```python ... ``` block NOW to execute the user's request.",
+                        "content": "[SYSTEM]: You did NOT output any Python code! Do NOT pretend it is done. Output ONLY a ```python ... ``` block NOW to execute the user's request.",
                     })
                     continue
 
                 if not reply_text:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ من النموذج المحلي")
-                    send_telegram("⚠️ النموذج المحلي رجّع رداً فارغاً. أرسل «كمل» أو بدّل بـ «سحابي».")
+                    send_telegram("⚠️ النموذج المحلي رجّع رداً فارغاً.")
                     return
 
                 save_task_checkpoint(task_id, goal, "completed", step, messages)
@@ -2245,7 +2064,7 @@ def run_local_codeact_loop(task_id, goal, messages, start_step=0, initial_pendin
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="وصلت للحد الأقصى للخطوات")
-        send_telegram(f"⏸️ وصلت المهمة إلى {MAX_TASK_STEPS} خطوة. أرسل «كمل» للمتابعة.")
+        send_telegram(f"⏸️ وصلت المهمة إلى {MAX_TASK_STEPS} خطوة.")
     except Exception as e:
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=str(e))
         send_telegram(f"⚠️ خطأ داخلي في المحرك المحلي:\n{e}")
@@ -2271,8 +2090,11 @@ def execute_cloud_tool(name, args, goal=""):
             send_telegram(f"⚙️ تحديث:\n{args.get('value', '')}")
             return {"ok": True}
         if act == "send_file":
-            return send_file_telegram(args.get("value", ""), args.get("caption", ""))
-        return {"ok": False, "error": f"Unknown telegram action: {act}"}
+            p = args.get("value", "")
+            if p and os.path.exists(p) and p.lower().endswith((".png", ".jpg", ".jpeg")):
+                _emit_screenshot_to_gui(p, args.get("caption", ""))
+            return send_file_telegram(p, args.get("caption", ""))
+        return {"ok": False, "error": f"Unknown action: {act}"}
     if name == "security_control":
         act = args.get("action", "")
         if act == "list_quarantine":
@@ -2357,7 +2179,7 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
             ok, reply = call_gemini_cloud(messages)
             if not ok:
                 save_task_checkpoint(task_id, goal, "paused_error", step - 1, messages, last_error=reply)
-                send_telegram(f"⚠️ توقفت المهمة عند الخطوة {step}:\n{reply}\n\nأرسل «كمل» أو بدّل بـ «محلي» ثم «كمل».")
+                send_telegram(f"⚠️ توقفت المهمة عند الخطوة {step}:\n{reply}")
                 return
 
             content = reply["content"]
@@ -2380,7 +2202,7 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
                     continue
                 if not content:
                     save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="رد فارغ")
-                    send_telegram("⚠️ النموذج رجّع رداً فارغاً. أرسل «كمل».")
+                    send_telegram("⚠️ النموذج رجّع رداً فارغاً.")
                     return
                 save_task_checkpoint(task_id, goal, "completed", step, messages)
                 save_memory("assistant", content)
@@ -2393,7 +2215,7 @@ def run_cloud_agent_loop(task_id, goal, messages, start_step=0, initial_pending_
             save_task_checkpoint(task_id, goal, "running", step, messages)
 
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error="وصلت للحد الأقصى")
-        send_telegram(f"⏸️ وصلت المهمة إلى {MAX_TASK_STEPS} خطوة. أرسل «كمل» للمتابعة.")
+        send_telegram(f"⏸️ وصلت المهمة إلى {MAX_TASK_STEPS} خطوة.")
     except Exception as e:
         save_task_checkpoint(task_id, goal, "paused_error", step, messages, last_error=str(e))
         send_telegram(f"⚠️ خطأ داخلي:\n{e}")
@@ -2439,7 +2261,7 @@ def resume_approval_decision(decision, expected_task_id=None):
 def start_or_resume_task(user_text):
     global current_task_thread
     if current_task_thread and current_task_thread.is_alive():
-        send_telegram("⏳ راني خدام على مهمة حالياً. استنى نكملها أو أرسل «وقف».")
+        send_telegram("⏳ راني خدام على مهمة حالياً. استنى نكملها أو اضغط «إيقاف المهمة».")
         return
 
     pending = get_latest_active_task()
@@ -2452,7 +2274,7 @@ def start_or_resume_task(user_text):
         if low in ("رفض", "لا", "الغاء", "إلغاء", "no", "reject"):
             resume_approval_decision("reject")
             return
-        send_telegram("🛡️ كاين أمر حساس ينتظر قرارك. اضغط «موافق» أو «رفض» (أو أرسل «وقف»).")
+        send_telegram("🛡️ كاين أمر حساس ينتظر قرارك. اضغط «موافق» أو «رفض».")
         return
 
     if pending and pending["status"] == "waiting_user":
@@ -2484,7 +2306,7 @@ def start_or_resume_task(user_text):
         current_task_thread.start()
         return
 
-    if pending and pending["status"] == "paused_error" and low in ("كمل", "اكمل", "أكمل", "واصل", "resume"):
+    if pending and pending["status"] in ("paused_error", "cancelled") and low in ("كمل", "اكمل", "أكمل", "واصل", "resume"):
         send_telegram(f"▶️ راني نواصل المهمة بوضع ({get_active_provider()})...")
         current_task_thread = threading.Thread(
             target=_dispatch_loop,
@@ -2510,7 +2332,7 @@ def start_or_resume_task(user_text):
         if ACTION_GOAL_REGEX.search(user_text):
             skill_hint = find_similar_skill(user_text)
             if skill_hint:
-                user_content = f"{user_content}\n\n[Reference proven Python snippet from past similar task]\n```python\n{skill_hint}\n```"
+                user_content = f"{user_content}\n\n[Reference proven Python snippet]\n```python\n{skill_hint}\n```"
     messages.append({"role": "user", "content": user_content})
 
     task_id = uuid.uuid4().hex[:10]
@@ -2521,152 +2343,7 @@ def start_or_resume_task(user_text):
     current_task_thread.start()
 
 
-# ===================== لوحة help التفاعلية ومراقب الأمن =====================
-def send_clean_help():
-    msg_count, task_count, skill_count, db_kb = get_db_stats()
-    q_count = len(get_quarantine_files())
-    w_count = len(whitelist)
-    pending = get_latest_active_task()
-    task_status = f"{pending['status']} ({pending['goal'][:40]})" if pending else "لا توجد مهمة معلّقة"
-    prov = get_active_provider()
-    active_model = f"CodeAct / {OLLAMA_MODEL}" if prov == "ollama" else GEMINI_MODEL
-    exec_mode = get_exec_mode()
-    exec_label = "🔇 سيلونس (خلفية صامتة)" if exec_mode == "silent" else "🖥️ مباشر (تفاعل مع الشاشة)"
-
-    kb = {
-        "inline_keyboard": [
-            [
-                {"text": "🖥️ وضع مباشر", "callback_data": "cmd:direct"},
-                {"text": "🔇 وضع سيلونس", "callback_data": "cmd:silent"},
-            ],
-            [
-                {"text": f"✅ القائمة البيضاء ({w_count})", "callback_data": "menu:whitelist"},
-                {"text": f"🔒 الحجر ({q_count})", "callback_data": "menu:quarantine"},
-            ],
-            [
-                {"text": f"💬 الرسائل ({msg_count})", "callback_data": "menu:messages"},
-                {"text": f"📋 المهام ({task_count})", "callback_data": "menu:tasks"},
-                {"text": f"🧠 المهارات ({skill_count})", "callback_data": "menu:skills"},
-            ],
-            [
-                {"text": "🧠 محلي", "callback_data": "cmd:local"},
-                {"text": "⚡ سحابي", "callback_data": "cmd:cloud"},
-                {"text": "⏹️ وقف", "callback_data": "cmd:stop"},
-            ],
-            [
-                {"text": "▶️ كمل", "callback_data": "cmd:resume"},
-                {"text": "🧹 امسح الذاكرة", "callback_data": "cmd:clear"},
-                {"text": "🔄 تحديث", "callback_data": "menu:refresh"},
-            ],
-        ]
-    }
-
-    send_telegram(
-        f"🛡️ حالة المحرك المستقل\n"
-        f"• العقل النشط: {'محلي' if prov == 'ollama' else 'سحابي'} ({active_model})\n"
-        f"• وضع التنفيذ: {exec_label}\n"
-        f"• القائمة البيضاء: {w_count} برنامج\n"
-        f"• القائمة السوداء (الحجر): {q_count} ملف\n"
-        f"• الذاكرة الدائمة: {db_kb:.1f} KB ({msg_count} رسالة | {task_count} مهمة | {skill_count} مهارة)\n"
-        f"• حالة المهمة: {task_status}\n\n"
-        f"👇 اضغط على أي زر للاستعراض أو التبديل:",
-        reply_markup=kb,
-    )
-
-
-def handle_menu_callback(data):
-    if data == "menu:refresh":
-        send_clean_help()
-        return
-
-    if data == "cmd:direct":
-        set_exec_mode("direct")
-        send_telegram("🖥️ تم تفعيل الوضع المباشر (يمكن للوكيل فتح البرامج والنوافذ على الشاشة).")
-        return
-
-    if data == "cmd:silent":
-        set_exec_mode("silent")
-        send_telegram("🔇 تم تفعيل الوضع الصامت (سيلونس): كل المهام ومعاينات المجلدات ستتم في الخلفية بدون أي حركة على الشاشة.")
-        return
-
-    if data == "menu:whitelist":
-        items = sorted(whitelist)
-        body = "\n".join(f"• {x}" for x in items) if items else "القائمة فارغة."
-        send_telegram(f"✅ القائمة البيضاء ({len(items)} برنامج):\n\n{body}")
-        return
-
-    if data == "menu:quarantine":
-        files = get_quarantine_files()
-        body = "\n".join(f"• {f}" for f in files) if files else "لا توجد ملفات محجورة حالياً."
-        send_telegram(f"🔒 القائمة السوداء / الحجر ({len(files)} ملف):\n\n{body}")
-        return
-
-    if data == "menu:messages":
-        with db_lock:
-            conn = sqlite3.connect(STATE_DB)
-            rows = conn.execute("SELECT timestamp, role, content FROM memory ORDER BY id DESC LIMIT 15").fetchall()
-            conn.close()
-        if not rows:
-            send_telegram("💬 لا توجد رسائل محفوظة في الذاكرة حالياً.")
-            return
-        lines = []
-        for ts, role, content in reversed(rows):
-            icon = "👤" if role == "user" else "🤖"
-            short = content.replace("\n", " ")[:120]
-            lines.append(f"{icon} [{ts[5:16]}] {short}")
-        send_telegram("💬 آخر 15 رسالة في الذاكرة:\n\n" + "\n".join(lines))
-        return
-
-    if data == "menu:tasks":
-        with db_lock:
-            conn = sqlite3.connect(STATE_DB)
-            rows = conn.execute("SELECT status, goal, step_count, updated_at FROM tasks ORDER BY updated_at DESC LIMIT 15").fetchall()
-            conn.close()
-        if not rows:
-            send_telegram("📋 لا توجد مهام مسجلة حالياً.")
-            return
-        lines = [f"• [{st}] ({steps} خطوة) {g[:60]} — {ts[5:16]}" for st, g, steps, ts in rows]
-        send_telegram("📋 آخر 15 مهمة:\n\n" + "\n".join(lines))
-        return
-
-    if data == "menu:skills":
-        with db_lock:
-            conn = sqlite3.connect(STATE_DB)
-            rows = conn.execute("SELECT id, goal, created_at FROM skills ORDER BY id DESC LIMIT 15").fetchall()
-            conn.close()
-        if not rows:
-            send_telegram("🧠 لا توجد مهارات محفوظة بعد.")
-            return
-        lines = [f"• #{sid}: {g[:70]} ({ts[5:16]})" for sid, g, ts in rows]
-        send_telegram("🧠 آخر 15 مهارة محفوظة:\n\n" + "\n".join(lines))
-        return
-
-    if data == "cmd:local":
-        set_active_provider("ollama")
-        send_telegram(f"🧠 تم التبديل إلى الوضع المحلي (CodeAct / {OLLAMA_MODEL}).")
-    elif data == "cmd:cloud":
-        if not _get_valid_gemini_keys():
-            send_telegram("⚠️ ضع مفتاح GEMINI_API_KEYS أولاً في أعلى ملف manus_agent.py.")
-        else:
-            set_active_provider("gemini")
-            send_telegram(f"⚡ تم التبديل إلى الوضع السحابي ({GEMINI_MODEL} — مفاتيح متاحة: {len(_get_valid_gemini_keys())}).")
-    elif data == "cmd:stop":
-        if current_task_thread and current_task_thread.is_alive():
-            task_cancel_event.set()
-        else:
-            p = get_latest_active_task()
-            if p:
-                save_task_checkpoint(p["id"], p["goal"], "cancelled", p["step_count"], p["messages"])
-                send_telegram("⏹️ تم إلغاء المهمة المعلّقة.")
-            else:
-                send_telegram("ℹ️ لا توجد مهمة قيد التشغيل حالياً.")
-    elif data == "cmd:resume":
-        start_or_resume_task("كمل")
-    elif data == "cmd:clear":
-        clear_memory_db()
-        send_telegram("🧹 تم مسح ذاكرة الدردشة بنجاح. يمكنك البدء من جديد الآن.")
-
-
+# ===================== مراقب الأمن وتيليغرام =====================
 def monitor_network():
     global alert_counter
     while True:
@@ -2749,8 +2426,6 @@ def listen_telegram():
                                 whitelist.add(info["name"].lower())
                                 save_whitelist(whitelist)
                             send_telegram(f"✅ تمت إضافة {info['name']} للقائمة البيضاء.")
-                    elif data.startswith(("menu:", "cmd:")):
-                        handle_menu_callback(data)
                     continue
 
                 msg = upd.get("message", {})
@@ -2780,26 +2455,24 @@ def listen_telegram():
                     continue
 
                 low = text.lstrip("/").lower()
-                if low in ("help", "مساعدة"):
-                    send_clean_help()
-                elif low in ("سيلونس", "صامت", "وضع صامت", "silent"):
+                if low in ("سيلونس", "صامت", "وضع صامت", "silent"):
                     set_exec_mode("silent")
-                    send_telegram("🔇 تم تفعيل الوضع الصامت (سيلونس): كل المهام ومعاينات المجلدات ستتم في الخلفية بدون أي حركة على الشاشة.")
+                    send_telegram("🔇 تم تفعيل وضع التنفيذ في الخلفية.")
                 elif low in ("مباشر", "وضع مباشر", "direct"):
                     set_exec_mode("direct")
-                    send_telegram("🖥️ تم تفعيل الوضع المباشر (يمكن للوكيل فتح البرامج والنوافذ على الشاشة).")
+                    send_telegram("🖥️ تم تفعيل وضع التنفيذ المباشر.")
                 elif low in ("امسح الذاكرة", "مسح الذاكرة", "clear"):
                     clear_memory_db()
-                    send_telegram("🧹 تم مسح ذاكرة الدردشة بنجاح. يمكنك البدء من جديد الآن.")
+                    send_telegram("🧹 تم مسح ذاكرة الدردشة بنجاح.")
                 elif low in ("محلي", "وضع محلي", "local"):
                     set_active_provider("ollama")
-                    send_telegram(f"🧠 تم التبديل إلى الوضع المحلي (CodeAct / {OLLAMA_MODEL}).")
+                    send_telegram(f"🧠 تم التبديل إلى الوضع المحلي ({OLLAMA_MODEL}).")
                 elif low in ("سحابي", "وضع سحابي", "cloud", "gemini"):
                     if not _get_valid_gemini_keys():
-                        send_telegram("⚠️ ضع مفتاح GEMINI_API_KEYS أولاً في أعلى ملف manus_agent.py.")
+                        send_telegram("⚠️ أضف مفتاح Gemini API أولاً من إعدادات الربط.")
                     else:
                         set_active_provider("gemini")
-                        send_telegram(f"⚡ تم التبديل إلى الوضع السحابي ({GEMINI_MODEL} — مفاتيح متاحة: {len(_get_valid_gemini_keys())}).")
+                        send_telegram(f"⚡ تم التبديل إلى الوضع السحابي ({GEMINI_MODEL}).")
                 elif low in ("وقف", "ايقاف", "إيقاف", "stop"):
                     if current_task_thread and current_task_thread.is_alive():
                         task_cancel_event.set()
@@ -2808,8 +2481,6 @@ def listen_telegram():
                         if p:
                             save_task_checkpoint(p["id"], p["goal"], "cancelled", p["step_count"], p["messages"])
                             send_telegram("⏹️ تم إلغاء المهمة المعلّقة.")
-                        else:
-                            send_telegram("ℹ️ لا توجد مهمة قيد التشغيل حالياً.")
                 else:
                     start_or_resume_task(text)
         except Exception:
@@ -2821,14 +2492,13 @@ def main():
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
     os.makedirs(INBOX_DIR, exist_ok=True)
     os.makedirs(QUARANTINE_DIR, exist_ok=True)
-    ensure_runtime_helper()
     init_db()
     mark_all_running_paused()
 
     threading.Thread(target=monitor_network, daemon=True).start()
     prov = get_active_provider()
     active_model = f"CodeAct / {OLLAMA_MODEL}" if prov == "ollama" else GEMINI_MODEL
-    mode_txt = "🔇 سيلونس" if get_exec_mode() == "silent" else "🖥️ مباشر"
+    mode_txt = "🔇 في الخلفية" if get_exec_mode() == "silent" else "🖥️ مباشر"
     send_telegram(f"✅ المحرك المستقل شغال ({'محلي' if prov == 'ollama' else 'سحابي'}: {active_model} | {mode_txt}).")
     listen_telegram()
 
